@@ -981,6 +981,16 @@ void Screen_Task(void *pvParameters)
   screen = (Screen *)build_screen_device(&screen_builder);
   printer = (Printer *)build_peripehals_device(&printer_builder);
 
+  // Versión del ESP32 para el renglón de avisos del login. Se arma aquí y no en
+  // config_github(): setup() corre antes de crear la pantalla y con screen nulo el equipo
+  // se reiniciaba en cada arranque (1.2.7). La versión ya se leyó de /github.txt en setup().
+  if(current_esp32_fw_v[0] != '\0')
+  {
+    char version_text[DISPLAY_WRONG_PASS_TEXT_LENGTH + 1];
+    snprintf(version_text, sizeof(version_text), "Version %s", current_esp32_fw_v);
+    screen->set_version_text(version_text);
+  }
+
   const int rows = 4;
   const int cols = 4;
 
@@ -2259,15 +2269,6 @@ void config_github()
     logger.log(current_display_fw_v);
     logger.log(", impresora ");
     logger.logln(current_printer_fw_v);
-
-    // El login la muestra en el renglón de avisos. Cambia solo con una OTA del ESP32, que
-    // reinicia: basta con armar el texto al arrancar.
-    if(current_esp32_fw_v[0] != '\0')
-    {
-      char version_text[DISPLAY_WRONG_PASS_TEXT_LENGTH + 1];
-      snprintf(version_text, sizeof(version_text), "Version %s", current_esp32_fw_v);
-      screen->set_version_text(version_text);
-    }
   }
 }
 
