@@ -215,9 +215,23 @@ extern "C"
 #define LLS_READ_INTERVAL_MS  600000UL
 /**
  * \def   LLS_RETRY_INTERVAL_MS
- * \brief Intervalo de reintento de lectura del sensor LLS cuando la última lectura falló (30 segundos).
+ * \brief Intervalo de reintento de lectura del sensor LLS cuando la última lectura falló en
+ *        todos sus intentos (30 segundos).
  */
 #define LLS_RETRY_INTERVAL_MS 30000UL
+/**
+ * \def   LLS_READ_ATTEMPTS
+ * \brief Intentos de cada lectura del sensor LLS antes de darla por fallida. Un error
+ *        pasajero (ruido en el cable) ya no cuenta como sensor desconectado.
+ */
+#define LLS_READ_ATTEMPTS     (uint8_t)3
+/**
+ * \def   LLS_ATTEMPT_DELAY_MS
+ * \brief Pausa entre intentos de una lectura del sensor LLS. Cada intento fallido tarda unos
+ *        100 ms (el timeout del puerto), así que una lectura sin sensor bloquea General_Task
+ *        unos 400 ms.
+ */
+#define LLS_ATTEMPT_DELAY_MS  50UL
 
 /*-------------- SPI PINS --------------*/
 /**

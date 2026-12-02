@@ -169,6 +169,10 @@ status LLS::send_command(command_struct *p_command)
   if(p_command->data)
     memcpy(&data[3], p_command->data, data_length - 1);
 
+  // Es pregunta-respuesta: lo que haya quedado en la entrada (ruido en el cable entre
+  // lecturas, o la respuesta tardía de un intento anterior) se leería como el inicio de
+  // esta respuesta, y el encabezado o el CRC saldrían mal.
+  flush_input();
   write_data(data, data_length);
 
   p_command->response_length = read_data(p_command->response, p_command->buffer_len);

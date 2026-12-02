@@ -2775,8 +2775,17 @@ void check_printer()
 }
 
 /**
- * 
- * 
+ * @brief Lee el nivel y la temperatura del sensor LLS.
+ *
+ * La primera lectura se hace al arrancar General_Task y después cada LLS_READ_INTERVAL_MS.
+ * Cada lectura hace hasta LLS_READ_ATTEMPTS intentos, separados LLS_ATTEMPT_DELAY_MS, y
+ * LLS::send_command() vacía la entrada antes de cada petición: un error pasajero ya no
+ * cuenta como sensor desconectado. Si se necesitó más de un intento, queda en el log.
+ *
+ * Si fallan todos, se manda FUEL_SENSOR_DISCONNECTED (una vez, hasta que vuelva a
+ * responder) y se reintenta cada LLS_RETRY_INTERVAL_MS. Mientras tanto se conservan el
+ * último nivel y la última temperatura válidos, en la pantalla y en los eventos. Antes de
+ * la primera lectura válida valen 0.
  */
 void get_lls_data()
 {
@@ -2792,7 +2801,23 @@ void get_lls_data()
 
   last_millis = current_millis;
 
-  status l_status = lls_device->read_lls_data(0x01);
+  status l_status = LLS::NO_DEVICE_ERROR;
+  status first_error = LLS::NO_DEVICE_ERROR;
+  uint8_t attempt;
+
+  for(attempt = 1; attempt <= LLS_READ_ATTEMPTS; attempt++)
+  {
+    if(attempt > 1)
+      vTaskDelay(LLS_ATTEMPT_DELAY_MS / portTICK_PERIOD_MS);
+
+    l_status = lls_device->read_lls_data(0x01);
+
+    if(l_status == LLS::NO_DEVICE_ERROR)
+      break;
+
+    if(attempt == 1)
+      first_error = l_status;
+  }
 
   if(l_status == LLS::NO_DEVICE_ERROR)
   {
@@ -2800,7 +2825,19 @@ void get_lls_data()
     lls_temp = lls_device->get_temperature(0x01);
 
     if(!sensor_connected)
+    {
       logger.logln("Sensor LLS respondio de nuevo.");
+    }
+    else if(attempt > 1)
+    {
+      // Sin los reintentos esto habría sido un "sensor desconectado": dice qué tan seguido
+      // falla la comunicación.
+      logger.log("Lectura LLS correcta al intento ");
+      logger.log(attempt);
+      logger.log(" (error del primero: ");
+      logger.log(first_error);
+      logger.logln(")");
+    }
 
     // El nivel y la temperatura ya viajan en el evento FUEL_LEVEL.
     logger.debug("Fuel: ");
@@ -2817,14 +2854,16 @@ void get_lls_data()
   }
   else
   {
-    // Cualquier error (timeout, CRC, encabezado, dirección o nivel fuera de rango)
-    // se trata como sensor no disponible y se reintenta en poco tiempo. En la SD solo
-    // queda el primer error y cada cambio de código, no cada reintento de 30 s.
+    // Cualquier error (timeout, CRC, encabezado, dirección o nivel fuera de rango) en
+    // todos los intentos se trata como sensor no disponible y se reintenta en poco tiempo.
+    // En la SD solo queda el primer error y cada cambio de código, no cada reintento de 30 s.
     if(l_status != last_error)
     {
       logger.log("Error LLS: ");
       logger.log(l_status);
-      logger.logln(" (se reintenta cada 30 s)");
+      logger.log(" en ");
+      logger.log(LLS_READ_ATTEMPTS);
+      logger.logln(" intentos (se reintenta cada 30 s)");
     }
     else
     {
@@ -2834,8 +2873,8 @@ void get_lls_data()
 
     last_error = l_status;
 
-    lls_fuel_level = 0;
-    lls_temp = 0;
+    // El nivel y la temperatura se quedan en la última lectura válida: el aviso de sensor
+    // desconectado ya le dice a la plataforma que no están al día.
 
     if(sensor_connected)
     {
