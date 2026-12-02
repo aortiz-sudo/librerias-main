@@ -101,7 +101,10 @@ void login_state::draw()
     logger.debugln("PANTALLA LOGIN\r\nIntroduzca la contraseña");
     this->m_device->change_pic();
     this->m_device->write_to_address(DISPLAY_PASSWORD_ADDRESS, (uint8_t *)this->m_password_text, sizeof(this->m_password_text) - 1);
-    this->m_cabinet_notice = false;   // Si el gabinete está abierto, screen() lo avisa en la primera pasada.
+    // En la primera pasada screen() escribe en el renglón de avisos la versión del ESP32 o,
+    // con el gabinete abierto, el aviso del gabinete.
+    this->m_cabinet_notice = false;
+    this->m_notice_pending = true;
 }
 
 void login_state::write_notice(const char *p_message)
@@ -122,13 +125,15 @@ void login_state::screen(char p_key)
 
     // Con el gabinete abierto (sin el puente de calibración) no se puede iniciar sesión:
     // se avisa en el renglón de "Clave invalida" y se descarta lo tecleado hasta que se
-    // cierre. Solo se puede regresar a la pantalla inicial.
+    // cierre. Solo se puede regresar a la pantalla inicial. Sin aviso, el renglón muestra
+    // la versión del ESP32.
     bool cabinet_locked = this->m_device->cabinet_locked();
 
-    if(cabinet_locked != this->m_cabinet_notice)
+    if(this->m_notice_pending || cabinet_locked != this->m_cabinet_notice)
     {
+        this->m_notice_pending = false;
         this->m_cabinet_notice = cabinet_locked;
-        write_notice(cabinet_locked ? this->m_cabinet_message : nullptr);
+        write_notice(cabinet_locked ? this->m_cabinet_message : this->m_device->get_version_text());
 
         if(cabinet_locked)
             reset();
@@ -141,8 +146,9 @@ void login_state::screen(char p_key)
         return;
     }
 
+    // Cualquier tecla quita "Clave invalida" y regresa la versión.
     if(p_key)
-        write_notice(nullptr);
+        write_notice(this->m_device->get_version_text());
 
     if(isDigit(p_key) && m_digit_counter < m_max_counter)
     {

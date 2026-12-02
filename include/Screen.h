@@ -399,6 +399,26 @@ class Screen : public I2C_Master_Device
         }
 
         /**
+         * \brief           Guarda el texto con la versión del ESP32 que el login muestra en el
+         *                  renglón de avisos mientras no haya otro aviso.
+         * \param p_text    Texto; se recorta a DISPLAY_WRONG_PASS_TEXT_LENGTH caracteres.
+         */
+        inline void set_version_text(const char *p_text)
+        {
+            strncpy(this->m_version_text, p_text, sizeof(this->m_version_text) - 1);
+            this->m_version_text[sizeof(this->m_version_text) - 1] = '\0';
+        }
+
+        /**
+         * \brief   Texto con la versión del ESP32 para el renglón de avisos del login.
+         * \returns Texto, vacío si no se leyó la versión de /github.txt.
+         */
+        inline const char *get_version_text() const
+        {
+            return this->m_version_text;
+        }
+
+        /**
          * \brief   Cambia la imagen mostrada en la pantalla.
          * \returns Estado de la operación.
          */
@@ -543,6 +563,7 @@ class Screen : public I2C_Master_Device
         volatile uint32_t m_tag_allocation_id = 0;    ///< Asignación de litros del tag leído (0: sin límite).
         volatile float m_tag_allowance = -1.0f;       ///< Litros disponibles del tag leído (negativo: sin límite).
         bool m_cabinet_state = false;                 ///< Estado del gabinete.
+        char m_version_text[DISPLAY_WRONG_PASS_TEXT_LENGTH + 1] = ""; ///< Versión del ESP32 para el login.
         float m_price = 0.0;                          ///< Precio actual.
         uint8_t m_brightness = 100;                   ///< Brillo actual.
         char* m_product = nullptr;                    ///< Producto actual.

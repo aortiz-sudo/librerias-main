@@ -1194,7 +1194,12 @@ void check_password(uint8_t *p_password, int args)
   {
     const char *text = "Clave invalida";
     logger.logln(text);
-    screen->write_to_address(DISPLAY_WRONG_PASS_ADDRESS, (uint8_t *)text, strlen(text));
+
+    // Rellenado con espacios para borrar completa la versión que el login muestra en el renglón.
+    char field[DISPLAY_WRONG_PASS_TEXT_LENGTH];
+    memset(field, ' ', sizeof(field));
+    memcpy(field, text, strlen(text));
+    screen->write_to_address(DISPLAY_WRONG_PASS_ADDRESS, (uint8_t *)field, sizeof(field));
   }
 }
 
@@ -2254,6 +2259,15 @@ void config_github()
     logger.log(current_display_fw_v);
     logger.log(", impresora ");
     logger.logln(current_printer_fw_v);
+
+    // El login la muestra en el renglón de avisos. Cambia solo con una OTA del ESP32, que
+    // reinicia: basta con armar el texto al arrancar.
+    if(current_esp32_fw_v[0] != '\0')
+    {
+      char version_text[DISPLAY_WRONG_PASS_TEXT_LENGTH + 1];
+      snprintf(version_text, sizeof(version_text), "Version %s", current_esp32_fw_v);
+      screen->set_version_text(version_text);
+    }
   }
 }
 

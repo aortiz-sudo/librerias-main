@@ -306,6 +306,7 @@ class login_state : public State
         char m_password_text[5] = { ' ', ' ', ' ', ' ', '\0' };   ///< Buffer para mostrar contraseña.
         uint8_t m_digit_counter = 0;                              ///< Contador de dígitos ingresados.
         bool m_cabinet_notice = false;                            ///< Se muestra el aviso del gabinete: no se inicia sesión.
+        bool m_notice_pending = false;                            ///< Recién dibujada: falta escribir la versión o el aviso del gabinete.
         const char *m_cabinet_message = "Gabinete abierto";       ///< Aviso con el gabinete abierto.
 };
 
