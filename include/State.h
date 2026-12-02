@@ -583,8 +583,7 @@ class dispatch_state : public State
         bool m_confirm_pending = false;     ///< La cantidad se recortó al saldo del tag: se espera "iniciar" otra vez.
         bool m_show_balance = false;        ///< Despacho libre de un tag con límite: el saldo queda a la vista.
         char m_balance_message[DISPLAY_MESSAGE_LENGTH + 1] = "";  ///< "Saldo X L".
-        const char *m_reading_tag_message = "Leyendo tag";        ///< Mensaje mientras se espera el tag para iniciar.
-        const char *m_tag_found_message = "Tag detectado";        ///< Mensaje en pausa cuando se vuelve a leer el tag.
+        const char *m_reading_tag_message = "Leyendo tag";        ///< Mensaje mientras se espera el tag para iniciar o reanudar.
         const char *m_cabinet_message = "Cerrar gabinete";        ///< Mensaje con el gabinete abierto.
         const char *m_finish_only_message = "Solo terminar";      ///< Mensaje si se intenta reanudar tras abrir el gabinete.
         bool m_cabinet_open = false;        ///< Gabinete abierto en la pasada anterior, para avisar solo al cambiar.

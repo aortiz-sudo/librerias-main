@@ -579,15 +579,10 @@ extern "C"
 /*--------------- LECTURA DEL TAG EN EL DESPACHO ---------------*/
 /**
  * \def   RFID_DISPATCH_READ_INTERVAL_MS
- * \brief Intervalo entre lecturas del tag desde que se presiona "iniciar" hasta que
- *        termina el despacho. Cada lectura bloquea General_Task de 100 a 200 ms.
+ * \brief Intervalo entre lecturas del tag mientras se espera para iniciar o reanudar el
+ *        despacho (despachando no se lee). Cada lectura bloquea General_Task de 100 a 200 ms.
  */
 #define RFID_DISPATCH_READ_INTERVAL_MS 1000UL
-/**
- * \def   RFID_MAX_MISSED_READS
- * \brief Lecturas seguidas sin el tag que inició el despacho para pausarlo.
- */
-#define RFID_MAX_MISSED_READS          3
 /**
  * \def   RFID_CHECK_INTERVAL_MS
  * \brief Fuera del despacho solo se consulta el lector, cada 10 minutos, para

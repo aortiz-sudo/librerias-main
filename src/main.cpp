@@ -314,6 +314,8 @@ static const char *unregistered_tag_message = "Tag desconocido";
 static const char *no_tag_list_message      = "Sin lista tags";
 static const char *no_allocation_message    = "Sin asignacion";
 static const char *no_balance_message       = "Saldo agotado";
+/// En una pausa, se leyó un tag distinto al que inició el despacho.
+static const char *other_tag_message        = "Tag diferente";
 
 /// Mutex para las listas de usuarios y tags (las usan las cuatro tareas).
 static SemaphoreHandle_t lists_mutex;
@@ -1038,9 +1040,9 @@ void Screen_Task(void *pvParameters)
 
     manage_screen(key);
 
-    // Los relés se aplican aquí y no en General_Task: esa tarea lee el tag durante el
-    // despacho y cada lectura la bloquea de 100 a 200 ms, lo que retrasaría el corte
-    // al llegar a la cantidad o al dejar de leer el tag.
+    // Los relés se aplican aquí y no en General_Task: esa tarea lee el tag (al iniciar y
+    // al reanudar) y otros periféricos, y cada lectura del lector RFID la bloquea de 100 a
+    // 200 ms, lo que retrasaría el corte al llegar a la cantidad.
     read_write_ios();
 
     update_calibration_console();
@@ -1521,7 +1523,7 @@ void dispatch(uint8_t *p_dispatch_volume, int args)
       last_pour_ticket = ticket_number;
 
       // El despacho solo arranca con un tag registrado, así que el evento siempre
-      // lleva su tag, aunque se termine en pausa porque ya no se leía.
+      // lleva su tag, aunque el tag ya no esté frente al lector.
       uint32_t allocation_id = screen->get_tag_allocation_id();
       trigger_event(FUEL_DISPATCHED, true, liters, true, allocation_id);
 
@@ -2848,15 +2850,16 @@ void get_lls_data()
 /**
  * @brief Lee el lector RFID para el despacho.
  *
- * Desde que se presiona "iniciar" hasta que termina el despacho, se lee cada
+ * El tag solo se lee cuando la pantalla de despacho lo pide, cada
  * RFID_DISPATCH_READ_INTERVAL_MS:
- * - Mientras no hay tag de despacho, el primer tag registrado en la plataforma pasa
- *   a ser el tag del despacho y la pantalla empieza a despachar. Un tag que no está
- *   registrado solo muestra el motivo, y se sigue leyendo.
- * - Después, cada lectura debe ser de ese mismo tag. Tras RFID_MAX_MISSED_READS
- *   lecturas seguidas sin él (no se lee nada, se lee otro tag o el lector no
- *   responde), se reporta como no detectado y la pantalla pausa el despacho. Con la
- *   primera lectura buena se reporta detectado otra vez y se puede reanudar.
+ * - Para iniciar ("iniciar"): el primer tag registrado en la plataforma pasa a ser el
+ *   tag del despacho y la pantalla empieza a despachar. Un tag que no está registrado
+ *   solo muestra el motivo, y se sigue leyendo.
+ * - Para reanudar ("iniciar" en una pausa): solo cuenta el tag que inició el despacho.
+ *   Otro tag muestra "Tag diferente", y se sigue leyendo.
+ * Mientras se despacha no se lee: el despacho ya no se pausa por no leer el tag. La
+ * sesión de lectura (Screen::get_tag_session()) es la misma desde "iniciar" hasta que
+ * termina el despacho, así que el tag del despacho se conserva en las pausas.
  *
  * Fuera de eso solo se consulta el lector cada RFID_CHECK_INTERVAL_MS, para avisar
  * si se desconectó. Se reporta desconectado tras RFID_MAX_TIMEOUTS consultas seguidas
@@ -2871,8 +2874,6 @@ void get_rfid_data()
   static bool has_dispatch_tag = false;
   /// Tag que inició el despacho.
   static uint32_t dispatch_tag = 0;
-  /// Lecturas seguidas sin el tag del despacho.
-  static uint8_t missed_reads = 0;
   /// Último tag rechazado, para no repetir el log en cada lectura mientras siga frente al lector.
   static uint32_t last_rejected_tag = UINT32_MAX;
   /// Consultas seguidas en las que el lector no respondió.
@@ -2881,12 +2882,12 @@ void get_rfid_data()
   bool reading = screen->get_screen_state() == DISPATCH_SCREEN_STATE && screen->get_tag_reading();
   uint8_t current_session = screen->get_tag_session();
 
-  // Cada sesión de lectura empieza sin tag de despacho.
-  if(!reading || current_session != session)
+  // Cada sesión (de "iniciar" al final del despacho) empieza sin tag de despacho. No se
+  // borra al dejar de leer: en una pausa se reanuda con el mismo tag.
+  if(current_session != session)
   {
     session = current_session;
     has_dispatch_tag = false;
-    missed_reads = 0;
     last_rejected_tag = UINT32_MAX;
   }
 
@@ -2922,73 +2923,34 @@ void get_rfid_data()
     rfid_disconnected_event_flag = false;
   }
 
-  // La lectura tarda de 100 a 200 ms: si mientras tanto se terminó o se volvió a
-  // iniciar la sesión, el resultado ya no aplica.
-  if(!reading || screen->get_tag_session() != session)
+  // La lectura tarda de 100 a 200 ms: si mientras tanto se dejó de leer, se terminó o se
+  // volvió a iniciar la sesión, el resultado ya no aplica.
+  if(!reading || !screen->get_tag_reading() || screen->get_tag_session() != session)
     return;
 
-  uint32_t int_tag = tag_read ? (uint32_t)((tag_data[0] << 16) | (tag_data[1] << 8) | tag_data[2]) : 0;
+  // Sin tag frente al lector se sigue esperando, con el último mensaje en la pantalla.
+  if(!tag_read)
+    return;
 
-  if(!has_dispatch_tag)
+  uint32_t int_tag = (uint32_t)((tag_data[0] << 16) | (tag_data[1] << 8) | tag_data[2]);
+  char read_tag[16];
+  snprintf(read_tag, sizeof(read_tag), "%010u", int_tag);
+
+  if(has_dispatch_tag)
   {
-    if(!tag_read)
-      return;
-
-    char read_tag[16];
-    snprintf(read_tag, sizeof(read_tag), "%010u", int_tag);
-
-    // Solo se despacha con un tag registrado en la plataforma y, si tiene límite, con
-    // una asignación vigente hoy que todavía tenga saldo.
-    tag_record tag = {};
-    uint32_t allocation_id = 0;
-    float allowance = -1.0f;
-    tag_status_t tag_status = find_tag(read_tag, &tag);
-
-    if(tag_status == TAG_REGISTERED)
-      tag_status = check_allocation(&tag, &allocation_id, &allowance);
-
-    if(tag_status == TAG_REGISTERED)
+    // En una pausa solo se reanuda con el tag que inició el despacho.
+    if(int_tag == dispatch_tag)
     {
-      // En el evento viaja el identificador tal como está en la plataforma.
-      snprintf(str_tag, sizeof(str_tag), "\"%s\"", tag.identifier);
-      dispatch_tag = int_tag;
-      has_dispatch_tag = true;
-      missed_reads = 0;
-
-      // El saldo va antes del aviso de tag detectado: la pantalla lo usa al arrancar.
-      screen->set_tag_allowance(session, allocation_id, allowance);
       screen->set_tag_status(session, true, nullptr);
-
-      logger.log("Tag valido, inicia el despacho: ");
-      logger.logln(str_tag);
-
-      if(allocation_id > 0)
-      {
-        logger.log("Saldo de la asignacion ");
-        logger.log(allocation_id);
-        logger.log(": ");
-        logger.log(allowance, 2);
-        logger.logln(" L");
-      }
+      logger.logln("Se volvio a leer el tag del despacho: se reanuda.");
     }
     else
     {
-      const char *message = unregistered_tag_message;
-      const char *log_text = "Tag no registrado: ";
-
-      switch(tag_status)
-      {
-        case TAG_NO_LIST:       message = no_tag_list_message;   log_text = "Sin lista de tags; se rechaza el tag "; break;
-        case TAG_NO_ALLOCATION: message = no_allocation_message; log_text = "Tag con limite sin asignacion vigente: "; break;
-        case TAG_NO_BALANCE:    message = no_balance_message;    log_text = "Tag con limite sin saldo: "; break;
-        default: break;
-      }
-
-      screen->set_tag_status(session, false, message);
+      screen->set_tag_status(session, false, other_tag_message);
 
       if(int_tag != last_rejected_tag)
       {
-        logger.log(log_text);
+        logger.log("Tag diferente al del despacho: ");
         logger.logln(read_tag);
         last_rejected_tag = int_tag;
       }
@@ -2997,18 +2959,60 @@ void get_rfid_data()
     return;
   }
 
-  if(tag_read && int_tag == dispatch_tag)
-  {
-    if(missed_reads >= RFID_MAX_MISSED_READS)
-      logger.logln("Se volvio a leer el tag del despacho");
+  // Para iniciar: solo se despacha con un tag registrado en la plataforma y, si tiene
+  // límite, con una asignación vigente hoy que todavía tenga saldo.
+  tag_record tag = {};
+  uint32_t allocation_id = 0;
+  float allowance = -1.0f;
+  tag_status_t tag_status = find_tag(read_tag, &tag);
 
-    missed_reads = 0;
-    screen->set_tag_status(session, true, nullptr);
-  }
-  else if(missed_reads < RFID_MAX_MISSED_READS && ++missed_reads == RFID_MAX_MISSED_READS)
+  if(tag_status == TAG_REGISTERED)
+    tag_status = check_allocation(&tag, &allocation_id, &allowance);
+
+  if(tag_status == TAG_REGISTERED)
   {
-    screen->set_tag_status(session, false, nullptr);
-    logger.logln("No se lee el tag del despacho");
+    // En el evento viaja el identificador tal como está en la plataforma.
+    snprintf(str_tag, sizeof(str_tag), "\"%s\"", tag.identifier);
+    dispatch_tag = int_tag;
+    has_dispatch_tag = true;
+
+    // El saldo va antes del aviso de tag detectado: la pantalla lo usa al arrancar.
+    screen->set_tag_allowance(session, allocation_id, allowance);
+    screen->set_tag_status(session, true, nullptr);
+
+    logger.log("Tag valido, inicia el despacho: ");
+    logger.logln(str_tag);
+
+    if(allocation_id > 0)
+    {
+      logger.log("Saldo de la asignacion ");
+      logger.log(allocation_id);
+      logger.log(": ");
+      logger.log(allowance, 2);
+      logger.logln(" L");
+    }
+  }
+  else
+  {
+    const char *message = unregistered_tag_message;
+    const char *log_text = "Tag no registrado: ";
+
+    switch(tag_status)
+    {
+      case TAG_NO_LIST:       message = no_tag_list_message;   log_text = "Sin lista de tags; se rechaza el tag "; break;
+      case TAG_NO_ALLOCATION: message = no_allocation_message; log_text = "Tag con limite sin asignacion vigente: "; break;
+      case TAG_NO_BALANCE:    message = no_balance_message;    log_text = "Tag con limite sin saldo: "; break;
+      default: break;
+    }
+
+    screen->set_tag_status(session, false, message);
+
+    if(int_tag != last_rejected_tag)
+    {
+      logger.log(log_text);
+      logger.logln(read_tag);
+      last_rejected_tag = int_tag;
+    }
   }
 }
 

@@ -602,10 +602,10 @@ void dispatch_state::finish_dispatch()
 
 void dispatch_state::screen(char p_key)
 {
-    // El tag lo lee General_Task desde que se presiona "iniciar" hasta que termina el
-    // despacho (get_rfid_data en main.cpp). Aquí se reacciona a lo que reporta: el
-    // primer tag registrado arranca el despacho, y si el tag que lo inició deja de
-    // leerse, se pausa y no se puede reanudar hasta volver a leerlo.
+    // El tag lo lee General_Task (get_rfid_data en main.cpp) solo para iniciar y para
+    // reanudar: "iniciar" lo pide y el despacho arranca con el primer tag registrado; en
+    // una pausa, "iniciar" lo vuelve a pedir y se reanuda con el tag que lo inició.
+    // Mientras se despacha no se lee.
     bool tag_changed = this->m_device->tag_message_changed();
     bool tag_detected = this->m_device->get_tag_detected();
 
@@ -622,6 +622,8 @@ void dispatch_state::screen(char p_key)
         if(this->m_counter == 1)
             pause_dispatch();
 
+        // Si en la pausa ya se pedía el tag para reanudar, se deja de leer.
+        this->m_device->suspend_tag_reading();
         this->m_cabinet_stop = true;
         cabinet_changed = false;
         write_message(this->m_cabinet_message);
@@ -640,6 +642,14 @@ void dispatch_state::screen(char p_key)
             {
                 this->m_device->set_transition(true, DISPATCH_MENU_SCREEN_STATE);
             }
+            else if(this->m_confirm_pending)
+            {
+                // La cantidad escrita pasaba del saldo del tag y se recortó: no arranca hasta
+                // que el despachador ve el saldo y vuelve a presionar "iniciar". El tag ya se
+                // leyó, así que no tiene que seguir frente al lector.
+                if(p_key == ENTER)
+                    begin_dispatch();
+            }
             else if(!this->m_device->get_tag_reading())
             {
                 // "Iniciar" solo pide el tag; el despacho arranca en cuanto se lee.
@@ -649,23 +659,11 @@ void dispatch_state::screen(char p_key)
                     write_message(this->m_reading_tag_message);
                 }
             }
-            else if(this->m_confirm_pending)
-            {
-                // La cantidad escrita pasaba del saldo del tag y se recortó: no arranca hasta
-                // que el despachador ve el saldo y vuelve a presionar "iniciar".
-                if(tag_changed)
-                    write_message(tag_detected ? this->m_balance_message : this->m_no_tag_message);
-
-                if(p_key == ENTER)
-                {
-                    if(tag_detected)
-                        begin_dispatch();
-                    else
-                        write_message(this->m_no_tag_message);
-                }
-            }
             else if(tag_detected)
             {
+                // Ya se leyó el tag: no se vuelve a leer hasta una pausa. Se conservan su
+                // saldo y su asignación.
+                this->m_device->suspend_tag_reading();
                 float allowance = this->m_device->get_tag_allowance();
 
                 if(m_quantity_dispatch && allowance >= 0.0f && m_volume > allowance)
@@ -692,17 +690,9 @@ void dispatch_state::screen(char p_key)
 
         case 1: // 0x13 - DISPATCHING_STARTED: detener
         {
+            // Despachando no se lee el tag: solo se pausa con "detener" (o el gabinete).
             if(p_key == BACK)
-            {
                 pause_dispatch();
-            }
-            else if(!tag_detected)
-            {
-                // RFID_MAX_MISSED_READS lecturas seguidas sin el tag del despacho:
-                // se pausa igual que con "detener".
-                pause_dispatch();
-                write_message(this->m_no_tag_message);
-            }
             break;
         }
 
@@ -728,20 +718,30 @@ void dispatch_state::screen(char p_key)
                 break;
             }
 
-            if(tag_changed)
-                write_message(tag_detected ? this->m_tag_found_message : this->m_no_tag_message);
-
-            if(p_key == ENTER)
-            {
-                // Solo se reanuda mientras se lee el tag que inició el despacho.
-                if(tag_detected)
-                    run_dispatch();
-                else
-                    write_message(this->m_no_tag_message);
-            }
-            else if(p_key == BACK)
+            if(p_key == BACK)
             {
                 finish_dispatch();
+            }
+            else if(this->m_device->get_tag_reading())
+            {
+                // Se pidió reanudar: se reanuda en cuanto se lee el tag que inició el
+                // despacho. Con otro tag se muestra el motivo y se sigue leyendo.
+                if(tag_detected)
+                {
+                    this->m_device->suspend_tag_reading();
+                    run_dispatch();
+                }
+                else if(tag_changed)
+                {
+                    const char *message = this->m_device->get_tag_message();
+                    write_message(message ? message : this->m_reading_tag_message);
+                }
+            }
+            else if(p_key == ENTER)
+            {
+                // Como al iniciar, "iniciar" solo pide el tag.
+                this->m_device->resume_tag_reading();
+                write_message(this->m_reading_tag_message);
             }
             break;
         }

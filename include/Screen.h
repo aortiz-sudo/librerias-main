@@ -140,9 +140,9 @@ class Screen : public I2C_Master_Device
         }
 
         /**
-         * \brief   Indica si se está leyendo el tag del despacho.
-         * \returns true: Antes de arrancar, se leyó un tag registrado. Ya arrancado,
-         *          se sigue leyendo el tag que inició el despacho.
+         * \brief   Indica si se leyó el tag que se espera.
+         * \returns true: Para iniciar, se leyó un tag registrado. En una pausa, se volvió
+         *          a leer el tag que inició el despacho.
          *          false: En caso contrario.
          */
         inline bool get_tag_detected() const
@@ -162,6 +162,32 @@ class Screen : public I2C_Master_Device
             this->m_tag_allocation_id = 0;
             this->m_tag_allowance = -1.0f;
             this->m_tag_session++;
+            this->m_tag_reading = true;
+        }
+
+        /**
+         * \brief   Deja de leer el tag sin terminar el despacho: ya se leyó para iniciar o
+         *          para reanudar, y mientras se despacha no se lee.
+         * \details Se conservan la sesión, el saldo y la asignación del tag, para la pausa y
+         *          para el final del despacho.
+         */
+        inline void suspend_tag_reading()
+        {
+            this->m_tag_reading = false;
+            this->m_tag_detected = false;
+            this->m_tag_message = nullptr;
+        }
+
+        /**
+         * \brief   Vuelve a leer el tag en una pausa: el despacho solo se reanuda con el tag
+         *          que lo inició.
+         * \details Sigue la misma sesión, así que se conservan el tag, el saldo y la
+         *          asignación. get_tag_detected() es false hasta que se vuelva a leer.
+         */
+        inline void resume_tag_reading()
+        {
+            this->m_tag_detected = false;
+            this->m_tag_message = nullptr;
             this->m_tag_reading = true;
         }
 
