@@ -1537,10 +1537,12 @@ void dispatch(uint8_t *p_dispatch_volume, int args)
       last_pour_pulses = pulses;
       last_pour_ticket = ticket_number;
 
-      // El despacho solo arranca con un tag registrado, así que el evento siempre
-      // lleva su tag, aunque el tag ya no esté frente al lector.
-      uint32_t allocation_id = screen->get_tag_allocation_id();
-      trigger_event(FUEL_DISPATCHED, true, liters, true, allocation_id);
+      // Con la validación, el despacho solo arranca con un tag registrado, así que el
+      // evento siempre lleva su tag, aunque el tag ya no esté frente al lector. Sin ella
+      // va con "tag": null y sin asignación: str_tag conserva el tag del último despacho
+      // validado y no se le debe atribuir este.
+      uint32_t allocation_id = TAG_VALIDATION_ENABLED ? screen->get_tag_allocation_id() : 0;
+      trigger_event(FUEL_DISPATCHED, true, liters, TAG_VALIDATION_ENABLED, allocation_id);
 
       // Se descuenta del saldo en cuanto termina, con o sin red, con los mismos litros
       // del evento (incluido el excedente del cierre); se libera cuando la plataforma
@@ -2134,11 +2136,16 @@ void config_tags()
   number_of_tags = 0;
   tags_available = false;
 
+  // En el registro de la SD queda con qué regla despacha esta versión.
+  if(!TAG_VALIDATION_ENABLED)
+    logger.logln("Validacion de tags apagada: se despacha sin tag.");
+
   File file = SD.open(TAGS_PATH, FILE_READ);
 
   if(!file)
   {
-    logger.logln("No hay lista de tags en la SD: no se podra despachar hasta descargarla.");
+    logger.logln(TAG_VALIDATION_ENABLED ? "No hay lista de tags en la SD: no se podra despachar hasta descargarla."
+                                        : "No hay lista de tags en la SD; se descargara de la plataforma.");
     return;
   }
 

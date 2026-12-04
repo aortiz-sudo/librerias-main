@@ -7,6 +7,19 @@
 #define _DEFINITIONS_H
 #include <stdint.h>
 
+/**
+ * \def   TAG_VALIDATION_ENABLED
+ * \brief Validación del tag para despachar.
+ * \details 1: "iniciar" pide un tag registrado en la plataforma (y, si tiene límite, con una
+ *          asignación vigente con saldo) para arrancar, y el mismo tag para reanudar.
+ *          0: apagada temporalmente. "Iniciar" arranca y reanuda sin leer el tag; el evento
+ *          del despacho va con "tag": null y sin asignación, sin límite de litros. Las listas
+ *          de tags y asignaciones se siguen descargando, y el lector se sigue revisando para
+ *          avisar si se desconecta.
+ *          Se cambia publicando una versión del ESP32 por OTA.
+ */
+#define TAG_VALIDATION_ENABLED              0
+
 /*---------  Comandos I2C para el control de la pantalla y la impresora  ---------*/
 /**
  * \def   I2C_WATCHDOG_RESET_CMD

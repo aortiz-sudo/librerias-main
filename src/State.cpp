@@ -611,7 +611,8 @@ void dispatch_state::screen(char p_key)
     // El tag lo lee General_Task (get_rfid_data en main.cpp) solo para iniciar y para
     // reanudar: "iniciar" lo pide y el despacho arranca con el primer tag registrado; en
     // una pausa, "iniciar" lo vuelve a pedir y se reanuda con el tag que lo inició.
-    // Mientras se despacha no se lee.
+    // Mientras se despacha no se lee. Con TAG_VALIDATION_ENABLED en 0 no se pide el tag:
+    // "iniciar" arranca y reanuda directo.
     bool tag_changed = this->m_device->tag_message_changed();
     bool tag_detected = this->m_device->get_tag_detected();
 
@@ -658,11 +659,19 @@ void dispatch_state::screen(char p_key)
             }
             else if(!this->m_device->get_tag_reading())
             {
-                // "Iniciar" solo pide el tag; el despacho arranca en cuanto se lee.
+                // "Iniciar" solo pide el tag; el despacho arranca en cuanto se lee. Sin
+                // validación arranca directo, sin saldo ni asignación.
                 if(p_key == ENTER)
                 {
-                    this->m_device->start_tag_reading();
-                    write_message(this->m_reading_tag_message);
+                    if(TAG_VALIDATION_ENABLED)
+                    {
+                        this->m_device->start_tag_reading();
+                        write_message(this->m_reading_tag_message);
+                    }
+                    else
+                    {
+                        begin_dispatch();
+                    }
                 }
             }
             else if(tag_detected)
@@ -745,9 +754,16 @@ void dispatch_state::screen(char p_key)
             }
             else if(p_key == ENTER)
             {
-                // Como al iniciar, "iniciar" solo pide el tag.
-                this->m_device->resume_tag_reading();
-                write_message(this->m_reading_tag_message);
+                // Como al iniciar, "iniciar" solo pide el tag. Sin validación se reanuda directo.
+                if(TAG_VALIDATION_ENABLED)
+                {
+                    this->m_device->resume_tag_reading();
+                    write_message(this->m_reading_tag_message);
+                }
+                else
+                {
+                    run_dispatch();
+                }
             }
             break;
         }
