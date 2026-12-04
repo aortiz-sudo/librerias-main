@@ -11,6 +11,11 @@
 #include <Arduino.h>
 #include <SD.h>
 #include "Logger.h"
+#include "Event_Scanner.h"
+
+#define EVENTS_SCAN_LIMIT               8192    ///< Bytes de /Eventos.txt que revisa como máximo una lectura de eventos.
+#define EVENTS_CHUNK_SIZE               512     ///< Bytes por lectura y escritura al leer o recortar /Eventos.txt.
+#define EVENTS_LOCK_FOREVER             UINT32_MAX  ///< lock_events_file(): esperar el candado sin límite.
 
 #define EVENTS_PATH                     "/Eventos.txt"             ///< Ruta de los eventos.
 #define PARAMETERS_PATH                 "/Parametros.txt"          ///< Ruta de los parámetros.
@@ -122,29 +127,58 @@ int count_lines(const char *p_path);
 bool write_lines(const char *p_path, char p_lines[][128], size_t p_count);
 
 /**
- * \brief           Función para guardar un evento que no se pudo enviar al servidor.
- * \param p_event   Evento que se quiere guardar.
+ * \brief   Crea el candado de /Eventos.txt. Se llama una vez, antes de crear las tareas.
+ *
+ *          General_Task guarda los eventos y HTTP_Task los lee y los borra. Sin candado, una
+ *          tarea podía leer o recortar el archivo a la mitad de una escritura de la otra.
+ */
+void init_events_file();
+
+/**
+ * \brief               Toma el candado de /Eventos.txt.
+ * \param p_timeout_ms  Espera máxima en ms, o EVENTS_LOCK_FOREVER.
+ * \returns             true si se tomó el candado.
+ */
+bool lock_events_file(uint32_t p_timeout_ms = EVENTS_LOCK_FOREVER);
+
+/** \brief Suelta el candado de /Eventos.txt. */
+void unlock_events_file();
+
+/**
+ * \brief           Guarda al final de /Eventos.txt un evento que no se pudo enviar al servidor.
+ * \param p_event   Evento que se quiere guardar: [{...}].
  * \returns         true: El evento se pudo guardar de manera exitosa.
  *                  false: El evento no se pudo guardar.
  */
 bool save_event(const char *p_event);
 
 /**
- * \brief           Función para obtener eventos guardados.
- * \param p_event   Buffer en donde se guardarán los eventos.
- * \param n         Variable que guardará la cantidad de eventos guardados.
- * \returns         -1: No se pudieron obtener los eventos guardados.
- *                 >-1: Longitud total del buffer.
+ * \brief               Lee los eventos más viejos de /Eventos.txt, desde el inicio del archivo.
+ *
+ *                      Toma cada evento completo aunque venga pegado a otro en el mismo
+ *                      renglón, y descarta los pedazos de eventos cortados.
+ *
+ * \param p_events      Buffer de salida: cada evento como objeto {...}, sin corchetes.
+ * \param p_max_events  Eventos que caben en p_events.
+ * \param p_read_bytes  Bytes del inicio del archivo que abarcan los eventos leídos y los
+ *                      pedazos descartados: lo que se le pasa a erase_events() al enviarlos.
+ * \param p_discarded   Pedazos descartados dentro de p_read_bytes.
+ * \returns             -1: No se pudo leer el archivo.
+ *                     >-1: Número de eventos en p_events.
  */
-int get_events(char p_event[][256], size_t *n);
+int get_events(char p_events[][EVENT_TEXT_SIZE], size_t p_max_events, size_t *p_read_bytes, size_t *p_discarded);
 
 /**
- * \brief           Función para eliminar eventos ya enviados al servidor.
- * \param n         Número de eventos que se quieren eliminar.
- * \returns         true: Los eventos pudieron ser eliminados.
- *                  false: No se pudieron eliminar los eventos.
+ * \brief               Borra del inicio de /Eventos.txt los eventos ya enviados al servidor.
+ *
+ *                      Los eventos guardados mientras se enviaba el lote quedan después de
+ *                      p_read_bytes y se conservan.
+ *
+ * \param p_read_bytes  Bytes que regresó get_events().
+ * \returns             true: Los eventos pudieron ser eliminados.
+ *                      false: No se pudieron eliminar los eventos.
  */
-bool erase_events(size_t n);
+bool erase_events(size_t p_read_bytes);
 
 /**
  * \brief               Función para guardar parámetros.

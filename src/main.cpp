@@ -2761,7 +2761,12 @@ void format_afterflow_times(char *p_text, size_t p_size)
 void check_reset()
 {
   if(rtc_data[RTC_HOUR_INDEX] == 3 && rtc_data[RTC_MINUTE_INDEX] == 0 && rtc_data[RTC_SECOND_INDEX] > 0 && rtc_data[RTC_SECOND_INDEX] < 5)
+  {
+    // Sin cortar a la mitad un cambio de /Eventos.txt de HTTP_Task. El candado ya no se
+    // suelta: nadie vuelve a tocar el archivo antes del reinicio.
+    lock_events_file(EVENTS_RESTART_WAIT_MS);
     ESP.restart();
+  }
 }
 
 /**
@@ -3439,11 +3444,10 @@ static int repair_empty_json_values(char *p_json, size_t p_size)
 }
 
 /**
- * @brief Envía los últimos eventos registrados en la cola al servidor.
+ * @brief Envía al servidor, en un solo lote, los eventos guardados en /Eventos.txt.
  *
- * Esta función se encarga de enviar en un solo paquete los últimos eventos registrados
- * en la cola de eventos del sistema. Intenta borrar los eventos enviados de la cola
- * para liberar espacio.
+ * Manda los EVENTS_PER_BATCH más viejos y, si el servidor los acepta, los borra del
+ * archivo. Los pedazos de eventos cortados se descartan al borrar.
  */
 void send_last_events()
 {
@@ -3453,15 +3457,31 @@ void send_last_events()
   /// El último envío de pendientes falló: con el servidor caído no se repite cada minuto.
   static bool send_failed = false;
 
-  size_t n_events = 0;
-  char events[10][MAX_EVENT_JSON_LENGTH] = { 0 };
+  char events[EVENTS_PER_BATCH][EVENT_TEXT_SIZE] = { 0 };
+  size_t read_bytes = 0;
+  size_t discarded = 0;
 
-  int length = get_events(events, &n_events);
+  // Los más viejos primero. Al enviarlos se borran los read_bytes del inicio del archivo:
+  // los eventos que se guarden mientras tanto quedan después y no se tocan.
+  int n_events = get_events(events, EVENTS_PER_BATCH, &read_bytes, &discarded);
 
-  if(length <= 0)
+  if(n_events <= 0)
   {
-    if(length < 0)
+    if(n_events < 0)
       logger.logln("No se pudieron leer los eventos guardados.");
+    else if(read_bytes > 0)
+    {
+      // Solo quedaban pedazos de eventos cortados: se limpian.
+      if(discarded > 0)
+      {
+        logger.log("Se descartaron ");
+        logger.log(discarded);
+        logger.logln(" pedazos de eventos incompletos.");
+      }
+
+      if(!erase_events(read_bytes))
+        logger.logln("No se pudieron eliminar los eventos.");
+    }
     else
       logger.debugln("No hay eventos en la cola.");
 
@@ -3469,7 +3489,7 @@ void send_last_events()
     return;
   }
 
-  for(size_t i = 0; i < n_events; i++)
+  for(int i = 0; i < n_events; i++)
   {
     int repaired = repair_empty_json_values(events[i], sizeof(events[i]));
 
@@ -3479,67 +3499,58 @@ void send_last_events()
       logger.logln("Evento guardado con valores vacios que no se pudieron reparar.");
   }
 
-  logger.debugln("Enviando ultimos eventos...");
+  logger.debugln("Enviando eventos guardados...");
 
-  if(length > 0)
+  // Un solo "[" al inicio y un solo "]" al final: antes cada evento traía su terminador
+  // y un evento de más en el archivo dejaba el lote terminado en ",".
+  char json[EVENTS_PER_BATCH * (EVENT_TEXT_SIZE + 1) + 2];
+
+  if(build_event_batch(json, sizeof(json), events, n_events) == 0)
   {
-    char json[MAX_EVENT_JSON_LENGTH*10];
-    memset(json, 0x00, sizeof(json));
-
-    logger.debugln(n_events);
-    size_t used = 0;
-
-    for(int i = 0; i < n_events; i++)
-    {
-      size_t to_copy = strlen(events[i]);
-
-      if(used + to_copy >= sizeof(json))
-      {
-        logger.logln("No hay espacio suficiente en el buffer.");
-        memset(json, 0x00, sizeof(json));
-        return;
-      }
-
-      memcpy(json + used, events[i], to_copy);
-      used += to_copy;
-    }
-
-    json[sizeof(json) - 1] = '\0';
-
-    logger.debugln(json);
-
-    xSemaphoreTake(http_mutex, portMAX_DELAY);
-    bool state = send_data(json);
-    xSemaphoreGive(http_mutex);
-    http_client->flush_headers();
-
-    if(!state)
-    {
-      if(!send_failed)
-      {
-        logger.log("No se pudieron enviar los ultimos ");
-        logger.log(n_events);
-        logger.logln(" eventos; se reintenta cada minuto.");
-      }
-      else
-        logger.debugln("No se pudieron enviar los eventos guardados.");
-
-      send_failed = true;
-      return;
-    }
-
-    send_failed = false;
-
-    logger.log("Ultimos ");
-    logger.log(n_events);
-    logger.logln(" eventos enviados.");
-
-    // La plataforma ya sumó estos despachos a "consumidos" de su asignación.
-    confirm_batch_consumption(json);
-
-    if(!erase_events(n_events))
-      logger.logln("No se pudieron eliminar los eventos.");
+    logger.logln("No hay espacio suficiente en el buffer.");
+    return;
   }
+
+  logger.debugln(json);
+
+  xSemaphoreTake(http_mutex, portMAX_DELAY);
+  bool state = send_data(json);
+  xSemaphoreGive(http_mutex);
+  http_client->flush_headers();
+
+  if(!state)
+  {
+    if(!send_failed)
+    {
+      logger.log("No se pudieron enviar ");
+      logger.log(n_events);
+      logger.logln(" eventos guardados; se reintenta cada minuto.");
+    }
+    else
+      logger.debugln("No se pudieron enviar los eventos guardados.");
+
+    send_failed = true;
+    return;
+  }
+
+  send_failed = false;
+
+  logger.log("Se enviaron ");
+  logger.log(n_events);
+  logger.logln(" eventos guardados.");
+
+  if(discarded > 0)
+  {
+    logger.log("Se descartaron ");
+    logger.log(discarded);
+    logger.logln(" pedazos de eventos incompletos.");
+  }
+
+  // La plataforma ya sumó estos despachos a "consumidos" de su asignación.
+  confirm_batch_consumption(json);
+
+  if(!erase_events(read_bytes))
+    logger.logln("No se pudieron eliminar los eventos.");
 }
 
 /**
@@ -4895,6 +4906,7 @@ void config_tasks()
   screen_mutex = xSemaphoreCreateMutex();
   i2c_mutex = xSemaphoreCreateMutex();
   lists_mutex = xSemaphoreCreateMutex();
+  init_events_file();
 
   Relay_Queue = xQueueCreate(5, 3);
   Event_Queue = xQueueCreate(10, sizeof(json_event_struct));

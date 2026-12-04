@@ -154,160 +154,227 @@ int get_number_of_lines(const char *p_path)
   return count;
 }
 
+/// Candado de /Eventos.txt y /Eventos_tmp.txt (ver init_events_file()).
+static SemaphoreHandle_t events_mutex = nullptr;
+
+void init_events_file()
+{
+  if(events_mutex == nullptr)
+    events_mutex = xSemaphoreCreateMutex();
+}
+
+bool lock_events_file(uint32_t p_timeout_ms)
+{
+  if(events_mutex == nullptr)
+    return true;
+
+  TickType_t ticks = p_timeout_ms == EVENTS_LOCK_FOREVER ? portMAX_DELAY : pdMS_TO_TICKS(p_timeout_ms);
+
+  return xSemaphoreTake(events_mutex, ticks) == pdTRUE;
+}
+
+void unlock_events_file()
+{
+  if(events_mutex != nullptr)
+    xSemaphoreGive(events_mutex);
+}
+
+/**
+ * @brief   Con el candado tomado: indica si existe /Eventos.txt. Si un recorte se cortó
+ *          entre borrar /Eventos.txt y renombrar el temporal, primero lo recupera.
+ */
+static bool events_file_exists()
+{
+  if(SD.exists(EVENTS_PATH))
+    return true;
+
+  if(!SD.exists(EVENTS_TMP_PATH))
+    return false;
+
+  bool renamed = SD.rename(EVENTS_TMP_PATH, EVENTS_PATH);
+  logger.logln(renamed ? "Se recupero /Eventos.txt de un recorte que no termino." : "No se pudo recuperar /Eventos.txt del archivo temporal.");
+
+  return renamed;
+}
+
+/**
+ * @brief   Copia p_length bytes de la posición actual de p_from al final de p_to.
+ * @return  true si se copiaron todos.
+ */
+static bool copy_bytes(File &p_from, File &p_to, size_t p_length)
+{
+  uint8_t chunk[EVENTS_CHUNK_SIZE];
+
+  while(p_length > 0)
+  {
+    size_t length = p_from.read(chunk, p_length < sizeof(chunk) ? p_length : sizeof(chunk));
+
+    if(length == 0 || p_to.write(chunk, length) != length)
+      return false;
+
+    p_length -= length;
+
+    // Con un archivo grande la copia tarda: se cede el núcleo a las otras tareas.
+    vTaskDelay(1);
+  }
+
+  return true;
+}
+
 bool save_event(const char *p_event)
 {
-  bool file_exists = SD.exists(EVENTS_PATH);
-  bool save = true;
+  // El evento y su salto de línea en una sola escritura. Eran dos: si el equipo se
+  // reiniciaba entre ellas, el siguiente evento quedaba pegado en el mismo renglón.
+  char line[EVENT_TEXT_SIZE + 4];
+  int length = snprintf(line, sizeof(line), "%s\r\n", p_event);
 
-  File file;
-
-  if(!file_exists)
+  if(length < 0 || length >= (int)sizeof(line))
   {
-    file = SD.open(EVENTS_PATH, FILE_WRITE, true);
+    logger.logln("No se pudo guardar el evento: no cabe en el renglon.");
+    return false;
+  }
+
+  lock_events_file();
+  events_file_exists();
+
+  File file = SD.open(EVENTS_PATH, FILE_APPEND, true);
+  bool save = file && file.write((const uint8_t *)line, length) == (size_t)length;
+
+  if(file)
     file.close();
 
-    if(!file)
-    {
-      logger.logln("No se pudo guardar el evento.");
-      return false;
-    }
-
-    save = write_to_file(EVENTS_PATH, p_event);
-  }
-  else
-    save = append_to_file(EVENTS_PATH, p_event);
+  unlock_events_file();
 
   if(save)
-  {
-    append_to_file(EVENTS_PATH, "\r\n");
     logger.debugln("Evento guardado con exito.");
-  }
   else
     logger.logln("No se pudo guardar el evento.");
-  
+
   return save;
 }
 
-int get_events(char p_event[][256], size_t *n)
+int get_events(char p_events[][EVENT_TEXT_SIZE], size_t p_max_events, size_t *p_read_bytes, size_t *p_discarded)
 {
+  *p_read_bytes = 0;
+  *p_discarded = 0;
+
+  lock_events_file();
+
   // El archivo solo existe desde que un evento no se pudo enviar. Sin esto, cada minuto
   // send_last_events() registraba "No se pudo abrir el archivo".
-  if(!SD.exists(EVENTS_PATH))
+  if(!events_file_exists())
+  {
+    unlock_events_file();
     return 0;
-
-  int lines = get_number_of_lines(EVENTS_PATH);
-
-  if(lines < 1)
-    return lines;
-
-  size_t events = lines > 10 ? 10 : lines;
-  *n = events;
+  }
 
   File file = SD.open(EVENTS_PATH, FILE_READ);
 
   if(!file)
   {
-    logger.logln("No se pudo abrir el archivo");
+    unlock_events_file();
+    logger.logln("No se pudo abrir el archivo de eventos.");
     return -1;
   }
 
-  size_t event_postion[events];
-  size_t line_counter = 0;
-  size_t event_counter = 0;
-  size_t char_counter = 0;
-  int total_length = 0;
+  Event_Scanner scanner(p_events, p_max_events, EVENTS_SCAN_LIMIT);
+  char chunk[EVENTS_CHUNK_SIZE];
+  size_t size = file.size();
+  size_t offset = 0;
+  bool more = true;
 
-  while(file.available())
+  while(more && offset < size)
   {
-    char c = file.read();
+    size_t remaining = size - offset;
+    size_t length = file.read((uint8_t *)chunk, remaining < sizeof(chunk) ? remaining : sizeof(chunk));
 
-    if(c == '[')
-    {
-      if(line_counter == (lines - (events - event_counter)))
-        event_postion[event_counter++] = char_counter;
+    if(length == 0)
+      break;
 
-      line_counter++;
-      vTaskDelay(1 / portTICK_PERIOD_MS);
-    }
-
-    char_counter++;
+    offset += length;
+    more = scanner.feed(chunk, length);
   }
-  
-  for(int i = 0; i < event_counter; i++)
-  {
-    file.seek(i == 0 ? event_postion[i] : event_postion[i] + 1);
-    int length = file.readBytesUntil(']', p_event[i], 256);
-    p_event[i][length++] = i == (event_counter - 1) ? ']' : ',';
-    p_event[i][length] = '\0';
-    total_length += length;
-  }
+
+  // Solo al llegar de verdad al final: si la lectura falló a la mitad, lo que falta no
+  // se da por leído.
+  if(more && offset >= size)
+    scanner.finish();
 
   file.close();
+  unlock_events_file();
 
-  return total_length;
+  if(more && offset < size)
+  {
+    logger.logln("No se pudo leer completo el archivo de eventos.");
+
+    if(scanner.events() == 0)
+      return -1;
+  }
+
+  *p_read_bytes = scanner.read_bytes();
+  *p_discarded = scanner.discarded();
+
+  return (int)scanner.events();
 }
 
-bool erase_events(size_t n)
+bool erase_events(size_t p_read_bytes)
 {
-  int total_lines = get_number_of_lines(EVENTS_PATH);
-  logger.debugln(total_lines);
+  if(p_read_bytes == 0)
+    return true;
 
-  if(total_lines <= 10)
-    return write_to_file(EVENTS_PATH, "");
-
-  if(SD.exists(EVENTS_TMP_PATH))
-    SD.remove(EVENTS_TMP_PATH);
-
-  File tmp = SD.open(EVENTS_TMP_PATH, FILE_WRITE, true);
+  // 1) Sin el candado, para no detener a General_Task mientras se copia un archivo grande:
+  //    lo que sigue a los eventos enviados pasa al temporal. Mientras tanto solo se pueden
+  //    agregar eventos al final, después de los "copied" bytes que se ven al abrirlo.
   File file = SD.open(EVENTS_PATH, FILE_READ);
+  File tmp = SD.open(EVENTS_TMP_PATH, FILE_WRITE, true);
 
   if(!file || !tmp)
-    return false;
-
-  size_t line_counter = 0;
-
-  while(file.available())
   {
-    char c = file.read();
-    tmp.print(c);
-
-    if(c == '\n')
-    {
-      line_counter++;
-      vTaskDelay(1 / portTICK_PERIOD_MS);
-    }
-
-    if(line_counter >= total_lines - n)
-    {
+    if(file)
       file.close();
+
+    if(tmp)
       tmp.close();
 
-      break;
-    }
-  }
-
-  if(!write_to_file(EVENTS_PATH, ""))
+    logger.logln("No se pudo abrir el archivo de eventos para borrar los enviados.");
     return false;
-
-  file = SD.open(EVENTS_PATH, FILE_WRITE);
-  tmp = SD.open(EVENTS_TMP_PATH, FILE_READ);
-
-  while(tmp.available())
-  {
-    char c = tmp.read();
-    file.print(c);
-    
-    if(c == '\n')
-      vTaskDelay(1 / portTICK_PERIOD_MS);
   }
+
+  size_t copied = file.size();
+  bool ok = p_read_bytes <= copied && file.seek(p_read_bytes) && copy_bytes(file, tmp, copied - p_read_bytes);
 
   file.close();
+
+  // 2) Con el candado: los eventos guardados durante el envío y la copia, y el cambio
+  //    de archivo.
+  lock_events_file();
+
+  if(ok)
+  {
+    file = SD.open(EVENTS_PATH, FILE_READ);
+    size_t size = file ? file.size() : 0;
+
+    ok = file && size >= copied && file.seek(copied) && copy_bytes(file, tmp, size - copied);
+
+    if(file)
+      file.close();
+  }
+
   tmp.close();
 
-  if(!SD.remove(EVENTS_TMP_PATH))
-    logger.logln("No se pudo borrar el archivo temporal");
+  // Si el equipo se apaga entre remove() y rename(), events_file_exists() recupera el
+  // temporal en el siguiente acceso.
+  if(ok)
+    ok = SD.remove(EVENTS_PATH) && SD.rename(EVENTS_TMP_PATH, EVENTS_PATH);
+  else
+    SD.remove(EVENTS_TMP_PATH);
 
-  return true;
+  unlock_events_file();
+
+  if(!ok)
+    logger.logln("No se pudieron borrar los eventos enviados de /Eventos.txt.");
+
+  return ok;
 }
 
 bool save_parameter(const char *p_path, const char **p_params, uint8_t *p_param_pos, size_t p_param_num)

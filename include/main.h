@@ -620,6 +620,12 @@ extern "C"
 
 #define MAX_EVENT_JSON_LENGTH 256       ///< Longitud máxima del JSON de un evento.
 #define MAX_UPDATE_JSON_LENGTH 64       ///< Longitud máxima del JSON de una actualización.
+#define EVENTS_PER_BATCH 10             ///< Eventos guardados que se mandan por lote, cada minuto.
+/**
+ * \def   EVENTS_RESTART_WAIT_MS
+ * \brief Espera máxima del reinicio diario a que HTTP_Task termine de cambiar /Eventos.txt.
+ */
+#define EVENTS_RESTART_WAIT_MS         3000UL
 
 /*--------------- BITS DE EVENTO DE LAS TAREAS (FreeRTOS) ---------------*/
 #define TRIGGER_BIT       (1 << 0)  ///< Bit de evento para disparar una acción.
