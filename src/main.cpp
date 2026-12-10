@@ -187,12 +187,37 @@ static bool calibrating = false;
 static bool rtc_ready   = false;
 /// Estado de la conexión del módulo Ethernet
 static bool ethernet_begin = false;
-/// Bandera para enviar evento de batería baja.
-static bool low_battery_event_flag = false;
+/**
+ * @brief Estado de una alerta con tiempo mínimo, histéresis y límite de frecuencia.
+ *        Lo actualiza update_alert() en cada vuelta de General_Task.
+ */
+struct alert_state
+{
+  bool armed = true;                ///< Se puede mandar. Se deshabilita al mandarla.
+  bool active = false;              ///< La condición estaba presente en la muestra anterior.
+  unsigned long active_since = 0;   ///< millis() desde que la condición está presente sin interrupción.
+  bool cleared = false;             ///< La condición estaba despejada en la muestra anterior.
+  unsigned long cleared_since = 0;  ///< millis() desde que la condición está despejada sin interrupción.
+  bool sent = false;                ///< Ya se mandó al menos una vez desde el arranque.
+  unsigned long last_sent = 0;      ///< millis() del último envío.
+  bool held = false;                ///< Ya se registró en el log que el límite de frecuencia la retiene.
+};
+
+/// Resultado de update_alert().
+enum alert_action
+{
+  ALERT_IDLE,     ///< Nada que hacer.
+  ALERT_SEND,     ///< Mandar la alerta ahora.
+  ALERT_REARMED,  ///< Se volvió a habilitar (solo para el log).
+  ALERT_HELD      ///< Se confirmó, pero el límite de frecuencia la retiene (solo para el log, una vez).
+};
+
+/// Alerta de batería baja.
+static alert_state low_battery_alert;
 /// Bandera para envar evento de gabinete abierto.
 static bool open_cabinet_event_flag = false;
-/// Bandera para enviar evento de impresora desconectada.
-static bool printer_disconnected_event_flag = false;
+/// Alerta de impresora desconectada.
+static alert_state printer_alert;
 /// Bandera para enviar evento de lector RFID desconectado.
 static bool rfid_disconnected_event_flag = false;
 ///
@@ -3554,8 +3579,98 @@ void send_last_events()
 }
 
 /**
+ * @brief Decide si se manda una alerta, con tiempo mínimo, histéresis y límite de frecuencia.
+ *
+ * - Tiempo mínimo: la condición debe mantenerse ALERT_CONFIRM_MS seguidos.
+ * - Histéresis: después de mandarla, se vuelve a habilitar solo cuando la condición está
+ *   claramente despejada ALERT_REARM_MS seguidos.
+ * - Límite: entre dos envíos pasan al menos ALERT_MIN_INTERVAL_MS, aunque ya se haya vuelto
+ *   a habilitar. Si al cumplirse la condición sigue confirmada, se manda en ese momento.
+ *
+ * @param p_alert   Estado de la alerta.
+ * @param p_active  La condición está presente en esta muestra.
+ * @param p_cleared La condición está claramente despejada en esta muestra. Nunca es true junto
+ *                  con p_active; con los dos en false (zona de histéresis) se reinician los
+ *                  dos tiempos.
+ * @param p_now     millis() actual.
+ * @return Lo que hay que hacer con la alerta.
+ */
+static alert_action update_alert(alert_state *p_alert, bool p_active, bool p_cleared, unsigned long p_now)
+{
+  if(p_active && !p_alert->active)
+    p_alert->active_since = p_now;
+
+  if(p_cleared && !p_alert->cleared)
+    p_alert->cleared_since = p_now;
+
+  p_alert->active = p_active;
+  p_alert->cleared = p_cleared;
+
+  if(!p_alert->armed)
+  {
+    if(p_cleared && p_now - p_alert->cleared_since >= ALERT_REARM_MS)
+    {
+      p_alert->armed = true;
+      return ALERT_REARMED;
+    }
+
+    return ALERT_IDLE;
+  }
+
+  if(!p_active || p_now - p_alert->active_since < ALERT_CONFIRM_MS)
+    return ALERT_IDLE;
+
+  if(p_alert->sent && p_now - p_alert->last_sent < ALERT_MIN_INTERVAL_MS)
+  {
+    // Se registra una sola vez por envío: si la condición entra y sale, no llena el log.
+    if(p_alert->held)
+      return ALERT_IDLE;
+
+    p_alert->held = true;
+    return ALERT_HELD;
+  }
+
+  p_alert->armed = false;
+  p_alert->sent = true;
+  p_alert->last_sent = p_now;
+  p_alert->held = false;
+
+  return ALERT_SEND;
+}
+
+/**
+ * @brief Registra en el log lo que pasó con una alerta. El voltaje sirve también para la
+ *        impresora: una caída de voltaje puede reiniciar la placa de la impresora.
+ *
+ * @param p_name   Nombre de la alerta.
+ * @param p_action Resultado de update_alert().
+ */
+static void log_alert(const char *p_name, alert_action p_action)
+{
+  if(p_action == ALERT_IDLE)
+    return;
+
+  logger.log(p_name);
+
+  if(p_action == ALERT_SEND)
+    logger.log(": se envia la alerta");
+  else if(p_action == ALERT_REARMED)
+    logger.log(": se despejo; se vuelve a habilitar la alerta");
+  else
+  {
+    logger.log(": se retiene la alerta, ya se envio una hace menos de ");
+    logger.log(ALERT_MIN_INTERVAL_MS / 3600000UL);
+    logger.log(" h");
+  }
+
+  logger.log(" (");
+  logger.log((double)voltage);
+  logger.logln(" V).");
+}
+
+/**
  * @brief Procesa los eventos del sistema y activa los disparadores correspondientes.
- * 
+ *
  * Esta función se encarga de verificar el estado de los sensores y periféricos del
  * sistema y dispara los eventos correspondientes en base a la lógica de negocio.
  */
@@ -3569,21 +3684,31 @@ void events()
   else if(!open_cabinet)
     open_cabinet_event_flag = false;
 
-  if(voltage < 12.0 && !printing && !low_battery_event_flag)
-  {
-    trigger_event(LOW_BATTERY);
-    low_battery_event_flag = true;
-  }
-  else if(voltage >= 12.0)
-    low_battery_event_flag = false;
+  unsigned long now = millis();
+  alert_action action;
 
-  if(printer_connected == 0 && !printer_disconnected_event_flag)
-  {
+  // Con la bomba o la impresora trabajando, la carga baja el voltaje: esas muestras no
+  // cuentan como batería baja y reinician el tiempo mínimo. Un despacho largo dura más
+  // que ALERT_CONFIRM_MS.
+  bool under_load = dispatching || calibrating || printing;
+  bool battery_low = !under_load && voltage < LOW_BATTERY_THRESHOLD_V;
+  bool battery_ok = voltage >= LOW_BATTERY_REARM_V;
+
+  action = update_alert(&low_battery_alert, battery_low, battery_ok, now);
+
+  if(action == ALERT_SEND)
+    trigger_event(LOW_BATTERY);
+
+  log_alert("Bateria baja", action);
+
+  // printer_connected también queda en 0 cuando falla una lectura I2C de la placa de la
+  // impresora, aunque la impresora siga conectada.
+  action = update_alert(&printer_alert, printer_connected == 0, printer_connected == 1, now);
+
+  if(action == ALERT_SEND)
     trigger_event(PRINTER_DISCONNECTED);
-    printer_disconnected_event_flag = true;
-  }
-  else if(printer_connected == 1)
-    printer_disconnected_event_flag = false;
+
+  log_alert("Impresora desconectada", action);
 }
 
 /**

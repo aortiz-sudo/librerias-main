@@ -187,6 +187,40 @@ extern "C"
  */
 #define AFTERFLOW_SETTING_MAX_MS  (unsigned long)30000
 
+/*------- ALERTAS DE BATERÍA E IMPRESORA -------*/
+/**
+ * \def   LOW_BATTERY_THRESHOLD_V
+ * \brief Voltaje bajo el cual la batería se considera baja.
+ */
+#define LOW_BATTERY_THRESHOLD_V   12.0f
+/**
+ * \def   LOW_BATTERY_REARM_V
+ * \brief Voltaje que la batería debe alcanzar para volver a habilitar la alerta (histéresis).
+ *        Sin este margen, un voltaje que oscila alrededor del umbral mandaba una alerta en
+ *        cada cruce.
+ */
+#define LOW_BATTERY_REARM_V       12.4f
+/**
+ * \def   ALERT_CONFIRM_MS
+ * \brief Tiempo seguido que la condición (batería baja o impresora desconectada) debe
+ *        mantenerse para mandar la alerta (60 s). Filtra el ruido de la medición y las
+ *        fallas momentáneas del I2C.
+ */
+#define ALERT_CONFIRM_MS          60000UL
+/**
+ * \def   ALERT_REARM_MS
+ * \brief Tiempo seguido que la condición debe estar despejada (batería en LOW_BATTERY_REARM_V
+ *        o más, impresora conectada) para volver a habilitar la alerta (5 min).
+ */
+#define ALERT_REARM_MS            300000UL
+/**
+ * \def   ALERT_MIN_INTERVAL_MS
+ * \brief Tiempo mínimo entre dos alertas del mismo tipo, aunque ya se haya vuelto a
+ *        habilitar (6 h). Si la condición sigue presente al cumplirse, se manda entonces.
+ *        Se cuenta desde el arranque: no sobrevive a un reinicio.
+ */
+#define ALERT_MIN_INTERVAL_MS     (6UL * 60UL * 60UL * 1000UL)
+
 /*-------------- UART PINS -------------*/
 /**
  * \def   RFID_RX_PIN
