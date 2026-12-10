@@ -3738,6 +3738,83 @@ bool sync_platform_data()
   return users_synced && tags_synced;
 }
 
+/**
+ * @brief Último resultado de un endpoint de la plataforma, para que platform_get() registre en
+ *        la SD solo los cambios.
+ */
+struct platform_endpoint_state
+{
+  char path[32];  ///< Ruta sin la consulta, p. ej. "/api/usuarios". Vacía = espacio libre.
+  int code;       ///< 0 si respondió bien; si no, el código HTTP o el error de la librería.
+};
+
+/// Uno por endpoint: dispositivos, usuarios, tags, asignaciones y productos, y uno de sobra.
+/// Por endpoint y no uno solo: si solo falla uno (en producción /api/asignaciones responde 401
+/// y los demás bien), uno global registraría una falla y una recuperación en cada ciclo.
+static platform_endpoint_state platform_states[6] = {};
+
+/**
+ * @brief Guarda el resultado de un endpoint y regresa el anterior.
+ *
+ * @param p_endpoint Endpoint completo; la consulta (desde '?') no cuenta.
+ * @param p_code     0 si respondió bien; si no, el código de la falla.
+ * @return El resultado anterior de ese endpoint (0 la primera vez). Con la tabla llena regresa
+ *         un valor distinto de p_code, para que el resultado sí se registre.
+ */
+static int platform_result_update(const char *p_endpoint, int p_code)
+{
+  size_t length = strcspn(p_endpoint, "?");
+
+  if(length >= sizeof(platform_states[0].path))
+    length = sizeof(platform_states[0].path) - 1;
+
+  platform_endpoint_state *free_slot = nullptr;
+
+  for(platform_endpoint_state &state : platform_states)
+  {
+    if(state.path[0] == '\0')
+    {
+      if(!free_slot)
+        free_slot = &state;
+
+      continue;
+    }
+
+    if(strlen(state.path) == length && strncmp(state.path, p_endpoint, length) == 0)
+    {
+      int previous = state.code;
+      state.code = p_code;
+      return previous;
+    }
+  }
+
+  if(!free_slot)
+    return p_code == 0 ? -1 : 0;
+
+  memcpy(free_slot->path, p_endpoint, length);
+  free_slot->path[length] = '\0';
+  free_slot->code = p_code;
+
+  return 0;
+}
+
+/**
+ * @brief Texto de los errores de la librería HTTP (códigos negativos, ver Global_Client.h).
+ */
+static const char *http_error_text(int p_code)
+{
+  switch(p_code)
+  {
+    case HTTP_ERROR_NOT_CONNECTED:     return "sin conexion";
+    case HTTP_ERROR_READ_TIMEOUT:      return "tiempo agotado";
+    case HTTP_ERROR_NO_STREAM:         return "sin contenido";
+    case HTTP_ERROR_NO_DEFINED_SERVER: return "sin servidor";
+    case HTTP_INVALID_REQUEST:         return "peticion invalida";
+    case HTTP_ERROR_BUFFER_OVERFLOW:   return "respuesta demasiado grande";
+    default:                           return "desconocido";
+  }
+}
+
 const char *platform_get(const char *p_endpoint, int *p_status)
 {
   if(p_status)
@@ -3761,19 +3838,74 @@ const char *platform_get(const char *p_endpoint, int *p_status)
   http_client->flush_headers();
 
   // Se lee con el mutex tomado: Websocket_Task también usa http_client (descarga de firmware).
-  if(p_status)
-    *p_status = http_client->get_last_status();
+  int http_status = http_client->get_last_status();
 
   xSemaphoreGive(http_mutex);
 
+  if(p_status)
+    *p_status = http_status;
+
+  // El valor de retorno de get_data_from_server() es el largo de la respuesta o un error de
+  // la librería; el código HTTP (401, 500...) solo está en http_status. Con 2xx y sin
+  // cuerpo válido, el error es el del retorno.
+  int code = 0;
+
   if(length <= 0)
   {
-    logger.log("Sin respuesta valida de la plataforma, codigo: ");
-    logger.logln(length);
+    code = (http_status / 100 == 2) ? length : http_status;
+
+    if(code == 0)
+      code = HTTP_ERROR_NO_STREAM;
+  }
+
+  // En la SD solo los cambios: la primera falla de la racha, un código distinto y la
+  // recuperación. Antes cada reintento escribía una línea (5 cada 5 min sin plataforma).
+  int previous = platform_result_update(p_endpoint, code);
+
+  char path[sizeof(platform_states[0].path)];
+  snprintf(path, sizeof(path), "%.*s", (int)strcspn(p_endpoint, "?"), p_endpoint);
+
+  if(code == 0)
+  {
+    if(previous != 0)
+    {
+      logger.log("La plataforma vuelve a responder GET ");
+      logger.log(path);
+      logger.logln(".");
+    }
+
+    return (const char *)platform_buffer;
+  }
+
+  if(code == previous)
+  {
+    logger.debug("Sigue sin respuesta valida GET ");
+    logger.debug(path);
+    logger.debug(", codigo: ");
+    logger.debugln(code);
     return nullptr;
   }
 
-  return (const char *)platform_buffer;
+  if(code >= 100)
+  {
+    logger.log("La plataforma rechazo GET ");
+    logger.log(path);
+    logger.log(": HTTP ");
+    logger.log(code);
+    logger.logln(".");
+  }
+  else
+  {
+    logger.log("Sin respuesta de la plataforma en GET ");
+    logger.log(path);
+    logger.log(": error ");
+    logger.log(code);
+    logger.log(" (");
+    logger.log(http_error_text(code));
+    logger.logln(").");
+  }
+
+  return nullptr;
 }
 
 const char *find_platform_list(const char *p_json)
