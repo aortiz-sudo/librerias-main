@@ -303,6 +303,36 @@ class Screen : public I2C_Master_Device
         }
 
         /**
+         * \brief           Establece la validación del tag que manda la plataforma (validarTag).
+         * \details         La copia Screen_Task en cada vuelta: solo aplica al siguiente
+         *                  "iniciar" (latch_tag_validation()).
+         * \param p_enabled true: se pide un tag registrado para iniciar y para reanudar.
+         */
+        inline void set_tag_validation(const bool p_enabled)
+        {
+            this->m_tag_validation = p_enabled;
+        }
+
+        /**
+         * \brief   Fija la regla del despacho que empieza ("iniciar") con la validación vigente.
+         * \details Vale para todo el despacho, pausas y evento final incluidos, aunque la
+         *          plataforma la cambie a la mitad.
+         */
+        inline void latch_tag_validation()
+        {
+            this->m_dispatch_tag_required = this->m_tag_validation;
+        }
+
+        /**
+         * \brief   Indica si el despacho en curso se inició pidiendo tag.
+         * \returns true: se pide el tag para reanudar, y el evento lleva el tag y la asignación.
+         */
+        inline bool dispatch_requires_tag() const
+        {
+            return this->m_dispatch_tag_required;
+        }
+
+        /**
          * \brief           Establece el precio actual.
          * \param p_price   Precio a establecer.
          */
@@ -562,6 +592,8 @@ class Screen : public I2C_Master_Device
         volatile uint8_t m_tag_session = 0;           ///< Sesión de lectura del tag.
         volatile uint32_t m_tag_allocation_id = 0;    ///< Asignación de litros del tag leído (0: sin límite).
         volatile float m_tag_allowance = -1.0f;       ///< Litros disponibles del tag leído (negativo: sin límite).
+        bool m_tag_validation = TAG_VALIDATION_DEFAULT; ///< Validación del tag vigente (validarTag de la plataforma).
+        bool m_dispatch_tag_required = false;         ///< Regla del despacho en curso, fijada al presionar "iniciar".
         bool m_cabinet_state = false;                 ///< Estado del gabinete.
         char m_version_text[DISPLAY_WRONG_PASS_TEXT_LENGTH + 1] = ""; ///< Versión del ESP32 para el login.
         float m_price = 0.0;                          ///< Precio actual.

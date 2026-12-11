@@ -27,6 +27,7 @@
 #define TAGS_PATH                       "/tags.txt"                ///< Ruta para los tags registrados en la plataforma.
 #define ALLOCATIONS_PATH                "/asignaciones.txt"        ///< Ruta para las asignaciones de litros de los tags con límite.
 #define AFTERFLOW_PATH                  "/escurrimiento.txt"       ///< Ruta de los tiempos del escurrimiento (mínimo y sin pulsos, en ms).
+#define TAG_VALIDATION_PATH             "/validar-tag.txt"         ///< Ruta de la validación del tag que mandó la plataforma (validarTag): 1 o 0.
 #define EVENTS_TMP_PATH                 "/Eventos_tmp.txt"         ///< Ruta temporal de los eventos.
 #define PARAMETERS_BACKUP_PATH          "/backups/Parametros.txt"  ///< Ruta para respaldo de los parametros.
 #define DISPATCHES_BACKUP_PATH          "/backups/Despachos.txt"   ///< Ruta para respaldo de los despachos.

@@ -354,6 +354,13 @@ static int number_of_tags = 0;
 static bool tags_available = false;
 
 /**
+ * Validación del tag para despachar (validarTag de /api/dispositivos), guardada en
+ * /validar-tag.txt. La escribe HTTP_Task (sync_device()) y Screen_Task la copia a la pantalla;
+ * cada despacho la fija al presionar "iniciar" (Screen::latch_tag_validation()).
+ */
+static volatile bool tag_validation_enabled = TAG_VALIDATION_DEFAULT;
+
+/**
  * Asignaciones de litros de este dispositivo, una vigente por tag. Sin conexión se despacha
  * con la última descarga y lo despachado se descuenta aquí (allocation_record::pending).
  */
@@ -434,6 +441,8 @@ static const char *firmware_update_state_event = "resultadoActualizacionFirmware
 static const char *device_connected_event = "deviceConnected";
 /// Evento de cambio de una asignación de litros o del límite de un tag (payload vacío).
 static const char *allocation_update_event = "asignacionActualizada";
+/// Evento de cambio en la configuración del dispositivo, p. ej. validarTag (payload vacío).
+static const char *device_config_event = "configuracionActualizada";
 /// Evento de API key creada o rotada desde la plataforma.
 static const char *api_key_event = "apiKey";
 
@@ -637,6 +646,10 @@ bool sync_users();
 bool sync_tags();
 /** @brief Descarga el producto del cliente y actualiza su nombre y precio. @return true si se encontró el producto. */
 bool sync_product();
+/** @brief Interpreta la validación del tag ("true"/"1" o "false"/"0"). @param p_text Texto. @param p_value Valor leído. @return false si el texto no es ninguno de esos. */
+static bool parse_tag_validation(const char *p_text, bool *p_value);
+/** @brief Carga la validación del tag guardada en /validar-tag.txt, o TAG_VALIDATION_DEFAULT. */
+void config_tag_validation();
 /** @brief Carga los tags guardados en la tarjeta SD. */
 void config_tags();
 /** @brief Copia la última lista de usuarios a las listas de inicio de sesión. Solo se llama sin sesión abierta. */
@@ -726,6 +739,8 @@ void update_firmware(const char *p_payload);
 void device_connected(const char *payload);
 /** @brief Callback de Socket.IO: cambió una asignación o el límite de un tag; pide descargar tags y asignaciones. @param p_payload Carga útil (vacía). */
 void allocation_updated(const char *p_payload);
+/** @brief Callback de Socket.IO: cambió la configuración del dispositivo (validarTag); pide volver a consultarlo. @param p_payload Carga útil (vacía). */
+void device_config_updated(const char *p_payload);
 /** @brief Callback de Socket.IO: se creó o rotó la API key del cliente; la guarda en la SD. @param p_payload {"apikey":"<idCliente>:<apikey>"}. */
 void api_key_updated(const char *p_payload);
 
@@ -852,6 +867,10 @@ static void on_socketio_reconnected()
 /// tag. Lo levanta Websocket_Task y lo atiende HTTP_Task con sync_limits().
 static volatile bool limits_sync_requested = false;
 
+/// La plataforma avisó (configuracionActualizada) que cambió la configuración del dispositivo,
+/// como validarTag. Lo levanta Websocket_Task y lo atiende HTTP_Task con sync_device().
+static volatile bool device_sync_requested = false;
+
 /**
  * @brief Tarea encargada de la comunicación HTTP con el servidor.
  * @param pvParameters Parámetros de la tarea (no utilizados).
@@ -936,7 +955,8 @@ void HTTP_Task(void *pvParameters)
 
     // Tags y asignaciones de litros: al avisar la plataforma y cada 30 min, porque la
     // plataforma no avisa al dar de alta o de baja un tag. Sin red se sigue despachando
-    // con lo último descargado.
+    // con lo último descargado. Antes se consulta el dispositivo (validarTag), por si se
+    // perdió el aviso configuracionActualizada.
     if(ethernet_begin && sync_attempted &&
        (limits_sync_requested || millis() - last_limits_sync_millis >= PLATFORM_LIMITS_SYNC_INTERVAL_MS))
     {
@@ -944,8 +964,17 @@ void HTTP_Task(void *pvParameters)
         logger.logln("La plataforma aviso cambios en tags o asignaciones; se descargan.");
 
       limits_sync_requested = false;
+      device_sync_requested = false;
+      sync_device();
       sync_limits();
       last_limits_sync_millis = millis();
+    }
+    else if(ethernet_begin && sync_attempted && device_sync_requested)
+    {
+      // Antes de consultar: si llega otro aviso durante la consulta, se vuelve a pedir.
+      device_sync_requested = false;
+      logger.logln("La plataforma aviso cambios en la configuracion del equipo; se consulta.");
+      sync_device();
     }
 
     // Enlace, IP del W5500 y renovación DHCP; después, si la plataforma dejó de responder con
@@ -998,6 +1027,8 @@ void Websocket_Task(void *pvParameters)
   websocket_client->set_event(firmware_update_event, update_firmware);
   websocket_client->set_event(allocation_update_event, allocation_updated);
   websocket_client->set_event(api_key_event, api_key_updated);
+  // Sexto evento: llena MAX_NUMBER_OF_EVENTS (Ethernet_SocketIO.h). Uno más se descarta.
+  websocket_client->set_event(device_config_event, device_config_updated);
   websocket_client->set_reconnect_callback(on_socketio_reconnected);
   websocket_client->set_identifer(websocket_identifier, device_name);
 
@@ -1097,6 +1128,7 @@ void Screen_Task(void *pvParameters)
   screen->init(brightness);
   screen->set_price(price);
   screen->set_product((const char *)product);
+  screen->set_tag_validation(tag_validation_enabled);
 
   update_display_rtc();
 
@@ -1130,6 +1162,10 @@ void Screen_Task(void *pvParameters)
 
       last_rtc_update = now;
     }
+
+    // La validación del tag la cambia HTTP_Task; solo esta tarea toca la pantalla. Aplica
+    // desde el siguiente "iniciar": el despacho en curso conserva la suya.
+    screen->set_tag_validation(tag_validation_enabled);
 
     manage_screen(key);
 
@@ -1178,6 +1214,7 @@ void setup()
   config_afterflow();
   sync_ticket_number();
   config_users();
+  config_tag_validation();
   config_tags();
   config_allocations();
   read_api_key();
@@ -1635,9 +1672,11 @@ void dispatch(uint8_t *p_dispatch_volume, int args)
       // Con la validación, el despacho solo arranca con un tag registrado, así que el
       // evento siempre lleva su tag, aunque el tag ya no esté frente al lector. Sin ella
       // va con "tag": null y sin asignación: str_tag conserva el tag del último despacho
-      // validado y no se le debe atribuir este.
-      uint32_t allocation_id = TAG_VALIDATION_ENABLED ? screen->get_tag_allocation_id() : 0;
-      trigger_event(FUEL_DISPATCHED, true, liters, TAG_VALIDATION_ENABLED, allocation_id);
+      // validado y no se le debe atribuir este. Cuenta la regla con la que arrancó este
+      // despacho, aunque la plataforma la haya cambiado después.
+      bool tag_required = screen->dispatch_requires_tag();
+      uint32_t allocation_id = tag_required ? screen->get_tag_allocation_id() : 0;
+      trigger_event(FUEL_DISPATCHED, true, liters, tag_required, allocation_id);
 
       // Se descuenta del saldo en cuanto termina, con o sin red, con los mismos litros
       // del evento (incluido el excedente del cierre); se libera cuando la plataforma
@@ -2219,27 +2258,74 @@ void config_users()
   latest_users_count = read_lines;
 }
 
+static bool parse_tag_validation(const char *p_text, bool *p_value)
+{
+  if(strcasecmp(p_text, "true") == 0 || strcmp(p_text, "1") == 0)
+  {
+    *p_value = true;
+    return true;
+  }
+
+  if(strcasecmp(p_text, "false") == 0 || strcmp(p_text, "0") == 0)
+  {
+    *p_value = false;
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * @brief Carga la validación del tag que mandó la plataforma la última vez (validarTag).
+ *
+ * Sin red se despacha con esta. Si /validar-tag.txt no existe (la plataforma todavía no la
+ * ha mandado) o no trae 1 o 0, se usa TAG_VALIDATION_DEFAULT. Corre en setup(): no toca la
+ * pantalla, que todavía no existe; Screen_Task se la pasa al crearla.
+ */
+void config_tag_validation()
+{
+  tag_validation_enabled = TAG_VALIDATION_DEFAULT;
+  const char *source = "valor por defecto";
+
+  if(SD.exists(TAG_VALIDATION_PATH))
+  {
+    char lines[1][128] = { "" };
+    bool value = false;
+
+    if(read_file(TAG_VALIDATION_PATH, lines, 1, '\n') >= 1 && parse_tag_validation(lines[0], &value))
+    {
+      tag_validation_enabled = value;
+      source = "guardada en la SD";
+    }
+    else
+      source = "valor por defecto; /validar-tag.txt no trae 1 o 0";
+  }
+
+  // En el registro de la SD queda con qué regla arranca el equipo.
+  logger.log("Validacion del tag: ");
+  logger.log(tag_validation_enabled ? "encendida" : "apagada");
+  logger.log(" (");
+  logger.log(source);
+  logger.logln(").");
+}
+
 /**
  * @brief Carga los tags guardados en /tags.txt (una línea "id,identificador" por tag).
  *
- * Si el archivo no existe no hay lista y no se puede despachar hasta que se
- * descargue de la plataforma. Un archivo vacío sí es una lista: la del cliente
- * sin tags, que rechaza todos.
+ * Si el archivo no existe no hay lista y, con la validación del tag encendida, no se puede
+ * despachar hasta que se descargue de la plataforma. Un archivo vacío sí es una lista: la
+ * del cliente sin tags, que rechaza todos.
  */
 void config_tags()
 {
   number_of_tags = 0;
   tags_available = false;
 
-  // En el registro de la SD queda con qué regla despacha esta versión.
-  if(!TAG_VALIDATION_ENABLED)
-    logger.logln("Validacion de tags apagada: se despacha sin tag.");
-
   File file = SD.open(TAGS_PATH, FILE_READ);
 
   if(!file)
   {
-    logger.logln(TAG_VALIDATION_ENABLED ? "No hay lista de tags en la SD: no se podra despachar hasta descargarla."
+    logger.logln(tag_validation_enabled ? "No hay lista de tags en la SD: no se podra despachar hasta descargarla."
                                         : "No hay lista de tags en la SD; se descargara de la plataforma.");
     return;
   }
@@ -4037,7 +4123,46 @@ const char *find_platform_list(const char *p_json)
 }
 
 /**
- * @brief Consulta el registro del dispositivo y actualiza el id de cliente.
+ * @brief Toma validarTag del dispositivo que regresó la plataforma y, si cambió, lo guarda en
+ *        /validar-tag.txt.
+ *
+ * Con null, sin el campo o con otro valor se conserva el último: mientras la plataforma no lo
+ * mande, solo queda en el log de depuración, no en la SD. Aplica desde el siguiente "iniciar".
+ *
+ * @param p_object Objeto del dispositivo, ya con parser.parse_json().
+ */
+static void update_tag_validation(const char *p_object)
+{
+  char text[8];
+  bool is_null = false;
+  bool value = false;
+
+  if(!parser.get_value_text(p_object, 0, "validarTag", text, sizeof(text), &is_null) || is_null)
+  {
+    logger.debugln("La plataforma no mando validarTag; se conserva la validacion del tag.");
+    return;
+  }
+
+  if(!parse_tag_validation(text, &value))
+  {
+    logger.debug("validarTag no es true ni false: ");
+    logger.debugln(text);
+    return;
+  }
+
+  if(value == tag_validation_enabled)
+    return;
+
+  tag_validation_enabled = value;
+  build_sd_info(TAG_VALIDATION_PATH, value ? "1\n" : "0\n", SAVE_FILE);
+
+  logger.logln(value ? "La plataforma encendio la validacion del tag: se pide tag para iniciar y reanudar."
+                     : "La plataforma apago la validacion del tag: se despacha sin tag.");
+}
+
+/**
+ * @brief Consulta el registro del dispositivo y actualiza el id de cliente y la validación
+ *        del tag (validarTag).
  *
  * Se busca con ?identificador=<MAC>: GET /api/dispositivos/<MAC> no sirve porque
  * la plataforma toma la MAC como id numérico y regresa otro dispositivo.
@@ -4073,6 +4198,9 @@ bool sync_device()
     // Por si la plataforma ignora el filtro y regresa todos los dispositivos.
     if(!parser.get_value_text(object, 0, "identificador", identifier, sizeof(identifier)) || strcasecmp(identifier, device_name) != 0)
       continue;
+
+    // Antes que el cliente, para que aplique aunque el dispositivo no tenga cliente.
+    update_tag_validation(object);
 
     char str_client_id[12];
     int client_index = parser.json_find_key_in_object(object, 0, "cliente");
@@ -5934,6 +6062,12 @@ void allocation_updated(const char *p_payload)
 {
   // Corre en Websocket_Task con http_mutex tomado: la descarga la hace HTTP_Task.
   limits_sync_requested = true;
+}
+
+void device_config_updated(const char *p_payload)
+{
+  // Como allocation_updated(): el payload viene vacío y la consulta la hace HTTP_Task.
+  device_sync_requested = true;
 }
 
 void api_key_updated(const char *p_payload)

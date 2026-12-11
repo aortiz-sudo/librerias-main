@@ -8,17 +8,20 @@
 #include <stdint.h>
 
 /**
- * \def   TAG_VALIDATION_ENABLED
- * \brief Validación del tag para despachar.
- * \details 1: "iniciar" pide un tag registrado en la plataforma (y, si tiene límite, con una
+ * \def   TAG_VALIDATION_DEFAULT
+ * \brief Validación del tag para despachar cuando no hay valor guardado en la SD: equipo
+ *        nuevo, o la plataforma todavía no manda el campo.
+ * \details La regla la manda la plataforma por dispositivo, en el campo validarTag de
+ *          /api/dispositivos, y se guarda en /validar-tag.txt. La plataforma avisa los cambios
+ *          con el evento configuracionActualizada de Socket.IO.
+ *          1: "iniciar" pide un tag registrado en la plataforma (y, si tiene límite, con una
  *          asignación vigente con saldo) para arrancar, y el mismo tag para reanudar.
- *          0: apagada temporalmente. "Iniciar" arranca y reanuda sin leer el tag; el evento
- *          del despacho va con "tag": null y sin asignación, sin límite de litros. Las listas
- *          de tags y asignaciones se siguen descargando, y el lector se sigue revisando para
- *          avisar si se desconecta.
- *          Se cambia publicando una versión del ESP32 por OTA.
+ *          0: "iniciar" arranca y reanuda sin leer el tag; el evento del despacho va con
+ *          "tag": null y sin asignación, sin límite de litros. Las listas de tags y
+ *          asignaciones se siguen descargando, y el lector se sigue revisando para avisar si
+ *          se desconecta.
  */
-#define TAG_VALIDATION_ENABLED              0
+#define TAG_VALIDATION_DEFAULT              0
 
 /*---------  Comandos I2C para el control de la pantalla y la impresora  ---------*/
 /**

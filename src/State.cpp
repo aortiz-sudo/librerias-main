@@ -611,8 +611,9 @@ void dispatch_state::screen(char p_key)
     // El tag lo lee General_Task (get_rfid_data en main.cpp) solo para iniciar y para
     // reanudar: "iniciar" lo pide y el despacho arranca con el primer tag registrado; en
     // una pausa, "iniciar" lo vuelve a pedir y se reanuda con el tag que lo inició.
-    // Mientras se despacha no se lee. Con TAG_VALIDATION_ENABLED en 0 no se pide el tag:
-    // "iniciar" arranca y reanuda directo.
+    // Mientras se despacha no se lee. Si la plataforma apagó la validación (validarTag) no se
+    // pide el tag: "iniciar" arranca y reanuda directo. La regla se fija al presionar
+    // "iniciar" y no cambia hasta terminar el despacho.
     bool tag_changed = this->m_device->tag_message_changed();
     bool tag_detected = this->m_device->get_tag_detected();
 
@@ -663,7 +664,10 @@ void dispatch_state::screen(char p_key)
                 // validación arranca directo, sin saldo ni asignación.
                 if(p_key == ENTER)
                 {
-                    if(TAG_VALIDATION_ENABLED)
+                    // La regla vale para todo este despacho: pausas y evento final.
+                    this->m_device->latch_tag_validation();
+
+                    if(this->m_device->dispatch_requires_tag())
                     {
                         this->m_device->start_tag_reading();
                         write_message(this->m_reading_tag_message);
@@ -755,7 +759,8 @@ void dispatch_state::screen(char p_key)
             else if(p_key == ENTER)
             {
                 // Como al iniciar, "iniciar" solo pide el tag. Sin validación se reanuda directo.
-                if(TAG_VALIDATION_ENABLED)
+                // Se usa la regla con la que arrancó el despacho, no la vigente.
+                if(this->m_device->dispatch_requires_tag())
                 {
                     this->m_device->resume_tag_reading();
                     write_message(this->m_reading_tag_message);
