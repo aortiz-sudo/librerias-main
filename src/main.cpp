@@ -10,6 +10,17 @@
 #include "github_ca.h"
 #include <time.h>
 #include <esp_ota_ops.h>
+#include <esp_mac.h>
+// Registro MR del W5500, para reiniciarlo por software (reset_ethernet_module()). Keypad.h
+// define OPEN y CLOSED, que w5100.h usa como nombres de constantes: se suspenden mientras se
+// incluye.
+#pragma push_macro("OPEN")
+#pragma push_macro("CLOSED")
+#undef OPEN
+#undef CLOSED
+#include <utility/w5100.h>
+#pragma pop_macro("CLOSED")
+#pragma pop_macro("OPEN")
 
 //========================= Variables Globales =========================//
 
@@ -132,7 +143,9 @@ static bool trigger_fw_update[3] = { false, false, false };
 
 //========================= Configuración de Red =========================//
 
-/// Dirección MAC para Ethernet.
+/// Dirección MAC para Ethernet. config_ethernet() pone la MAC de Ethernet de fábrica del ESP32;
+/// esta, la del ejemplo de Arduino, solo queda si no se puede leer. Antes la usaban todos los
+/// equipos: dos en la misma red recibían la misma IP del DHCP y se quitaban el tráfico.
 static uint8_t ethernet_mac_address[] = { 0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0xED };
 
 /// Dirección IP estática.
@@ -187,6 +200,29 @@ static bool calibrating = false;
 static bool rtc_ready   = false;
 /// Estado de la conexión del módulo Ethernet
 static bool ethernet_begin = false;
+/// IP que asignó el DHCP. Si el W5500 regresa otra, se reinició o perdió su configuración.
+static IPAddress ethernet_ip;
+
+// Peticiones a la plataforma sin respuesta con el cable conectado (ver
+// note_platform_result() y check_platform_reachability()). Solo se tocan con http_mutex tomado.
+
+/// Peticiones seguidas a la plataforma sin respuesta; 0 = la plataforma responde.
+static uint32_t platform_fail_count = 0;
+/// millis() de la primera petición sin respuesta de la racha.
+static unsigned long platform_fail_since = 0;
+/// Ya se reinició el W5500 en esta racha.
+static bool network_reinit_done = false;
+/// millis() del último reinicio del W5500 por falta de respuesta.
+static unsigned long network_reinit_millis = 0;
+/// Ya se registró que el equipo se reiniciará en cuanto esté en reposo.
+static bool network_restart_logged = false;
+
+/// Valor de network_restart_magic que indica que network_restart_count es válido.
+static constexpr uint32_t NETWORK_RESTART_MAGIC = 0x4E455452;
+/// Sobrevive a ESP.restart(); al encender trae basura y setup() lo reinicia.
+static RTC_NOINIT_ATTR uint32_t network_restart_magic;
+/// Reinicios seguidos por falta de respuesta de la plataforma: duplica la espera del siguiente.
+static RTC_NOINIT_ATTR uint8_t network_restart_count;
 /**
  * @brief Estado de una alerta con tiempo mínimo, histéresis y límite de frecuencia.
  *        Lo actualiza update_alert() en cada vuelta de General_Task.
@@ -647,8 +683,16 @@ void config_io_pins();
 void config_logger();
 /** @brief Configura la conexión Ethernet. */
 void config_ethernet();
-/** @brief Verifica el enlace físico de Ethernet. @return true si el enlace está activo. */
+/** @brief Revisa el enlace, la IP del W5500 y la renovación DHCP; sin IP, la pide (como máximo cada ETHERNET_DHCP_RETRY_MS). Con http_mutex tomado. @return true si hay enlace e IP. */
 bool check_ethernet_link();
+/** @brief Pide IP por DHCP y deja ethernet_begin y ethernet_ip. Con http_mutex tomado (o desde setup()). @return true si se obtuvo IP. */
+static bool start_ethernet();
+/** @brief Reinicia el W5500 por software y vuelve a pedir IP. Con http_mutex tomado. @param p_reason Motivo, para el log. */
+static void reset_ethernet_module(const char *p_reason);
+/** @brief Registra el resultado de una petición a la plataforma para check_platform_reachability(). Con http_mutex tomado. @param p_code Código HTTP o error negativo de la librería. */
+static void note_platform_result(int p_code);
+/** @brief Si la plataforma no responde con el cable conectado: reinicia el W5500 y, si no basta, el equipo (con la pantalla en reposo). Con http_mutex tomado, desde HTTP_Task. */
+void check_platform_reachability();
 /** @brief Arma el JSON con el que se envía o guarda un evento. @param p_event Evento. @param p_json Buffer destino. @param p_size Tamaño del buffer. @return true si cupo completo. */
 static bool build_event_json(const json_event_struct *p_event, char *p_json, size_t p_size);
 /** @brief Guarda un evento en /Eventos.txt sin intentar enviarlo; send_last_events() lo manda después. @param p_event Evento. */
@@ -831,6 +875,7 @@ void HTTP_Task(void *pvParameters)
     http_client->set_certificate(ca_cert);
 
   unsigned long last_millis = 0;
+  unsigned long last_link_check_millis = 0;
   unsigned long last_sync_millis = 0;
   unsigned long last_limits_sync_millis = 0;
   unsigned long sync_interval = 0;
@@ -903,12 +948,21 @@ void HTTP_Task(void *pvParameters)
       last_limits_sync_millis = millis();
     }
 
-    if(current_millis - last_millis > 60000)
+    // Enlace, IP del W5500 y renovación DHCP; después, si la plataforma dejó de responder con
+    // el cable conectado, se reinicia el W5500 o el equipo. Antes era cada 60 s y solo se
+    // revisaba el enlace: con el cable conectado nada recuperaba la red.
+    if(current_millis - last_link_check_millis >= ETHERNET_CHECK_INTERVAL_MS)
     {
       xSemaphoreTake(http_mutex, portMAX_DELAY);
       check_ethernet_link();
+      check_platform_reachability();
       xSemaphoreGive(http_mutex);
 
+      last_link_check_millis = current_millis;
+    }
+
+    if(current_millis - last_millis > 60000)
+    {
       send_last_events();
 
       last_millis = current_millis;
@@ -1133,6 +1187,18 @@ void setup()
   const esp_partition_t *running = esp_ota_get_running_partition();
   logger.log("Particion en uso: ");
   logger.logln(running != nullptr ? running->label : "?");
+
+  // Al encender, la memoria RTC trae basura: el contador solo vale tras un ESP.restart().
+  if(network_restart_magic != NETWORK_RESTART_MAGIC || esp_reset_reason() == ESP_RST_POWERON)
+  {
+    network_restart_magic = NETWORK_RESTART_MAGIC;
+    network_restart_count = 0;
+  }
+  else if(network_restart_count > 0)
+  {
+    logger.log("Reinicios seguidos por falta de respuesta de la plataforma: ");
+    logger.logln((unsigned int)network_restart_count);
+  }
 
   // Un solo renglón con todas las direcciones que responden.
   logger.log("Dispositivos I2C:");
@@ -3267,7 +3333,11 @@ bool send_data(const char *p_json)
   http_client->set_header("Content-Type", "application/json", 1);
   http_client->set_header("Content-Length", length, 2);
   http_client->set_header("x-api-key", api_key, 3);
-  return http_client->send_data_to_server((uint8_t *)p_json, strlen(p_json)) / 200 == 1 ? true : false;
+
+  int code = http_client->send_data_to_server((uint8_t *)p_json, strlen(p_json));
+  note_platform_result(code);
+
+  return code / 200 == 1;
 }
 
 /**
@@ -3324,7 +3394,11 @@ bool update_data(const char *p_json, const char *p_endpoint)
   http_client->set_header("Content-Length", length, 2);
   http_client->set_header("x-api-key", api_key, 3);
   http_client->set_secure(use_tls());
-  return http_client->update_data((uint8_t *)p_json, strlen(p_json) + 1) / 200 == 1 ? true : false;
+
+  int code = http_client->update_data((uint8_t *)p_json, strlen(p_json) + 1);
+  note_platform_result(code);
+
+  return code / 200 == 1;
 }
 
 /**
@@ -3879,6 +3953,7 @@ const char *platform_get(const char *p_endpoint, int *p_status)
 
   // Se lee con el mutex tomado: Websocket_Task también usa http_client (descarga de firmware).
   int http_status = http_client->get_last_status();
+  note_platform_result(http_status);
 
   xSemaphoreGive(http_mutex);
 
@@ -5119,75 +5194,353 @@ void config_ethernet()
 {
   Ethernet.init(CS_W5500);
 
+  // MAC de Ethernet de fábrica del ESP32: única por equipo y con el OUI de Espressif (el EMAC
+  // interno no se usa). Antes todos los equipos usaban DE:AD:BE:EF:FE:ED, la del ejemplo de
+  // Arduino: dos en la misma red recibían la misma IP del DHCP y se quitaban el tráfico.
+  if(esp_read_mac(ethernet_mac_address, ESP_MAC_ETH) != ESP_OK)
+    logger.logln("No se pudo leer la MAC de Ethernet del ESP32; se usa la fija.");
+
+  char mac_text[18];
+  snprintf(mac_text, sizeof(mac_text), "%02X:%02X:%02X:%02X:%02X:%02X",
+           ethernet_mac_address[0], ethernet_mac_address[1], ethernet_mac_address[2],
+           ethernet_mac_address[3], ethernet_mac_address[4], ethernet_mac_address[5]);
+
+  logger.log("MAC Ethernet: ");
+  logger.logln(mac_text);
+
   if(Ethernet.linkStatus() != LinkON)
   {
     logger.logln("Cable Ethernet no detectado.");
     return;
   }
 
-  if((ethernet_begin = Ethernet.begin(ethernet_mac_address)) == 0)
-  {
+  if(!start_ethernet())
     logger.logln("No se pudo configurar DHCP.");
-    vTaskDelay(1000 / portTICK_PERIOD_MS);
-  }
-  else
+}
+
+/// Ya se registró que el DHCP falla: se vuelve a registrar al obtener IP o al desconectar el cable.
+static bool dhcp_failure_logged = false;
+/// Ya hubo un intento de DHCP; con last_dhcp_millis limitan los intentos de las dos tareas.
+static bool dhcp_attempted = false;
+/// millis() del último intento de DHCP.
+static unsigned long last_dhcp_millis = 0;
+/// millis() de la última llamada a Ethernet.maintain().
+static unsigned long last_maintain_millis = 0;
+/// Espera hasta la siguiente llamada a Ethernet.maintain().
+static unsigned long maintain_interval = ETHERNET_MAINTAIN_INTERVAL_MS;
+/// Ya se registró que la renovación de la IP falla.
+static bool maintain_failure_logged = false;
+
+// Resultados de Ethernet.maintain() (DHCP_CHECK_* de Dhcp.h de la librería). Ese archivo no
+// se incluye: sus macros (DHCP_REQUEST, DHCP_ACK...) chocan con las de lwIP.
+static constexpr int MAINTAIN_RENEW_FAIL = 1;
+static constexpr int MAINTAIN_RENEW_OK = 2;
+static constexpr int MAINTAIN_REBIND_FAIL = 3;
+static constexpr int MAINTAIN_REBIND_OK = 4;
+
+static bool start_ethernet()
+{
+  ethernet_begin = Ethernet.begin(ethernet_mac_address, ETHERNET_DHCP_TIMEOUT_MS, ETHERNET_DHCP_RESPONSE_TIMEOUT_MS) != 0;
+  dhcp_attempted = true;
+  last_dhcp_millis = millis();
+
+  if(!ethernet_begin)
   {
-    logger.log("Ethernet configurado correctamente con IP: ");
-    logger.logln(Ethernet.localIP());
-    logger.log("Mascara de subred: ");
-    logger.logln(Ethernet.subnetMask());
-    logger.log("Puerta de enlace: ");
-    logger.logln(Ethernet.gatewayIP());
-    logger.log("DNS primario: ");
-    logger.logln(Ethernet.dnsServerIP());
+    ethernet_ip = IPAddress(0, 0, 0, 0);
+    return false;
+  }
+
+  ethernet_ip = Ethernet.localIP();
+  last_maintain_millis = millis();
+  maintain_interval = ETHERNET_MAINTAIN_INTERVAL_MS;
+  maintain_failure_logged = false;
+  dhcp_failure_logged = false;
+
+  logger.log("Ethernet con IP ");
+  logger.log(ethernet_ip);
+  logger.log(", mascara ");
+  logger.log(Ethernet.subnetMask());
+  logger.log(", puerta de enlace ");
+  logger.log(Ethernet.gatewayIP());
+  logger.log(", DNS ");
+  logger.logln(Ethernet.dnsServerIP());
+
+  return true;
+}
+
+/**
+ * @brief Suelta los sockets del W5500 que tenían los clientes HTTP y Socket.IO. Con http_mutex tomado.
+ *
+ * La librería da a cada conexión nueva el primer socket cerrado. Tras reiniciar el W5500 o
+ * perder el enlace, un cliente que conservara el índice de su socket podía leer la conexión de
+ * otro (Socket.IO se quedaría con la respuesta de un POST). Socket.IO lo nota en su siguiente
+ * lectura y se reconecta.
+ */
+static void drop_client_sockets()
+{
+  if(http_client)
+    http_client->client_stop();
+
+  if(websocket_client)
+    websocket_client->client_stop();
+}
+
+static void reset_ethernet_module(const char *p_reason)
+{
+  logger.log("Se reinicia el modulo Ethernet (W5500) y se pide IP de nuevo: ");
+  logger.logln(p_reason);
+
+  // Reinicio por software (bit RST del registro MR): el pin RST del módulo no llega al ESP32.
+  // Deja los registros como al encender; sin ETHERNET_LARGE_BUFFERS la librería usa esos mismos
+  // valores, y Ethernet.begin() vuelve a escribir la MAC y la IP.
+  SPI.beginTransaction(SPI_ETHERNET_SETTINGS);
+  W5100.writeMR(0x80);
+  SPI.endTransaction();
+
+  bool reset_done = false;
+
+  for(int i = 0; i < 20 && !reset_done; i++)
+  {
+    vTaskDelay(1 / portTICK_PERIOD_MS);
+    SPI.beginTransaction(SPI_ETHERNET_SETTINGS);
+    reset_done = W5100.readMR() == 0;
+    SPI.endTransaction();
+  }
+
+  if(!reset_done)
+    logger.logln("El W5500 no confirmo su reinicio.");
+
+  ethernet_begin = false;
+  drop_client_sockets();
+
+  if(!start_ethernet())
+  {
+    logger.logln("No se pudo obtener IP tras reiniciar el W5500; se reintenta cada minuto.");
+    dhcp_failure_logged = true;
   }
 }
 
 /**
- * @brief Verifica el estado del enlace Ethernet y reinicia DHCP si es necesario.
+ * @brief Renueva la IP con el servidor DHCP cuando toca (Ethernet.maintain()). Con http_mutex tomado.
  *
- * Verifica si hay cable conectado fisicamente al modulo W5500. Si hay enlace
- * pero no hay IP asignada, intenta obtener una por DHCP.
+ * Antes no se renovaba nunca: al vencer, el router podía dar la IP a otro aparato.
+ */
+static void maintain_dhcp_lease()
+{
+  if(millis() - last_maintain_millis < maintain_interval)
+    return;
+
+  int result = Ethernet.maintain();
+  last_maintain_millis = millis();
+
+  if(result == MAINTAIN_RENEW_OK || result == MAINTAIN_REBIND_OK)
+  {
+    IPAddress ip = Ethernet.localIP();
+
+    if((uint32_t)ip != (uint32_t)ethernet_ip)
+    {
+      logger.log("El DHCP asigno otra IP: ");
+      logger.logln(ip);
+    }
+    else if(maintain_failure_logged)
+      logger.logln("El DHCP volvio a renovar la IP.");
+    else
+      logger.debugln("IP renovada con el DHCP.");
+
+    ethernet_ip = ip;
+    maintain_interval = ETHERNET_MAINTAIN_INTERVAL_MS;
+    maintain_failure_logged = false;
+  }
+  else if(result == MAINTAIN_RENEW_FAIL || result == MAINTAIN_REBIND_FAIL)
+  {
+    // La librería deja la IP actual en el W5500: se sigue usando mientras funcione. Cada
+    // intento tarda hasta ETHERNET_DHCP_TIMEOUT_MS con http_mutex tomado: se espacian.
+    if(!maintain_failure_logged)
+    {
+      logger.log("No se pudo renovar la IP con el DHCP; se sigue usando la actual y se reintenta cada ");
+      logger.log(ETHERNET_MAINTAIN_RETRY_MS / 60000UL);
+      logger.logln(" min.");
+      maintain_failure_logged = true;
+    }
+
+    maintain_interval = ETHERNET_MAINTAIN_RETRY_MS;
+  }
+}
+
+/** @brief Termina la racha de peticiones sin respuesta de la plataforma. Con http_mutex tomado. */
+static void clear_platform_failures()
+{
+  platform_fail_count = 0;
+  network_reinit_done = false;
+  network_restart_logged = false;
+}
+
+static void note_platform_result(int p_code)
+{
+  // Cualquier respuesta HTTP (también 401 o 500) prueba que hay red hasta la plataforma.
+  if(p_code >= 100)
+  {
+    if(platform_fail_count > 0)
+    {
+      // En la SD solo si ya se había hecho algo: una falla suelta ya la registra el cliente HTTP.
+      if(network_reinit_done)
+      {
+        logger.log("La plataforma vuelve a responder tras ");
+        logger.log((millis() - platform_fail_since) / 60000UL);
+        logger.logln(" min sin respuesta.");
+      }
+      else
+        logger.debugln("La plataforma vuelve a responder.");
+    }
+
+    clear_platform_failures();
+    network_restart_count = 0;
+    return;
+  }
+
+  // Sin servidor configurado no es una falla de la red.
+  if(p_code == HTTP_ERROR_NO_DEFINED_SERVER)
+    return;
+
+  if(platform_fail_count == 0)
+    platform_fail_since = millis();
+
+  platform_fail_count++;
+}
+
+void check_platform_reachability()
+{
+  if(platform_fail_count == 0)
+    return;
+
+  unsigned long now = millis();
+  unsigned long failing_ms = now - platform_fail_since;
+
+  // 1) Con IP pero sin respuesta: se reinicia el W5500 y se pide IP de nuevo, y se repite con
+  //    la misma espera. Sin IP, check_ethernet_link() ya reintenta el DHCP cada minuto.
+  if(ethernet_begin && platform_fail_count >= NETWORK_MIN_FAILURES && failing_ms >= NETWORK_REINIT_AFTER_MS &&
+     (!network_reinit_done || now - network_reinit_millis >= NETWORK_REINIT_AFTER_MS))
+  {
+    char reason[96];
+    snprintf(reason, sizeof(reason), "la plataforma no responde desde hace %lu min (%lu intentos)",
+             failing_ms / 60000UL, (unsigned long)platform_fail_count);
+
+    reset_ethernet_module(reason);
+    network_reinit_done = true;
+    network_reinit_millis = millis();
+    return;
+  }
+
+  // 2) Ya con el W5500 reiniciado, si sigue sin respuesta se reinicia el equipo. Cada reinicio
+  //    seguido sin respuesta duplica la espera: con el servidor caído no se reinicia cada 30 min.
+  if(!network_reinit_done)
+    return;
+
+  uint8_t shift = network_restart_count < NETWORK_RESTART_MAX_SHIFT ? network_restart_count : NETWORK_RESTART_MAX_SHIFT;
+
+  if(failing_ms < (NETWORK_RESTART_AFTER_MS << shift))
+    return;
+
+  if(!network_restart_logged)
+  {
+    logger.log("La plataforma no responde desde hace ");
+    logger.log(failing_ms / 60000UL);
+    logger.logln(" min: se reinicia el equipo en cuanto este en reposo.");
+    network_restart_logged = true;
+  }
+
+  // En reposo: pantalla de bloqueo, sin despacho, calibración, impresión ni firmware pendiente,
+  // y sin eventos ni escrituras a la SD en cola. Se hace aquí y no en Screen_Task porque esta
+  // tarea no tiene ningún evento a medias: check_events() termina de enviarlo o guardarlo.
+  bool idle = screen != nullptr && screen->get_screen_state() == INITIAL_SCREEN_STATE &&
+              !dispatching && !calibrating && !printing && !pending_print &&
+              !trigger_fw_update[0] && !trigger_fw_update[1] && !trigger_fw_update[2] &&
+              uxQueueMessagesWaiting(Event_Queue) == 0 && uxQueueMessagesWaiting(SD_Write_Queue) == 0;
+
+  if(!idle)
+    return;
+
+  network_restart_magic = NETWORK_RESTART_MAGIC;
+
+  if(network_restart_count < UINT8_MAX)
+    network_restart_count++;
+
+  logger.log("Reiniciando el equipo por falta de respuesta de la plataforma (reinicio ");
+  logger.log((unsigned int)network_restart_count);
+  logger.logln(" seguido).");
+
+  // Igual que check_reset(): sin cortar a la mitad un cambio de /Eventos.txt.
+  lock_events_file(EVENTS_RESTART_WAIT_MS);
+  ESP.restart();
+}
+
+/**
+ * @brief Verifica el enlace Ethernet, la IP del W5500 y la renovación DHCP.
  *
- * @return true  Si hay enlace fisico y DHCP configurado.
- * @return false Si no hay cable o DHCP fallo.
+ * - Sin enlace: se marca la red como caída.
+ * - Con IP: si el W5500 ya no tiene la IP que dio el DHCP (se reinició o perdió su
+ *   configuración), se reinicia y se pide IP de nuevo; si la tiene, se renueva cuando toca.
+ * - Sin IP: se pide por DHCP, como máximo cada ETHERNET_DHCP_RETRY_MS.
+ *
+ * Se llama con http_mutex tomado, desde HTTP_Task y (sin IP) desde Websocket_Task.
+ *
+ * @return true  Si hay enlace e IP.
+ * @return false Si no hay cable o no hay IP.
  */
 bool check_ethernet_link()
 {
-  // Con cable pero sin DHCP, las dos tareas reintentan cada minuto: en la SD solo
-  // queda el primer intento fallido, hasta que se asigna IP o se desconecta el cable.
-  static bool dhcp_failure_logged = false;
-
   if(Ethernet.linkStatus() != LinkON)
   {
     if(ethernet_begin)
+    {
       logger.logln("Cable Ethernet desconectado.");
+      drop_client_sockets();
+    }
 
     ethernet_begin = false;
     dhcp_failure_logged = false;
+
+    // Al volver el cable se pide IP de nuevo: lo que no respondió antes ya no cuenta.
+    clear_platform_failures();
     return false;
   }
 
-  if(!ethernet_begin)
+  if(ethernet_begin)
   {
-    if(!dhcp_failure_logged)
-      logger.logln("Cable Ethernet detectado. Configurando DHCP...");
-    else
-      logger.debugln("Reintentando DHCP...");
+    // localIP() lee el registro del chip. Si el W5500 se reinició (p. ej. por una baja de
+    // voltaje) queda en 0.0.0.0 y el enlace vuelve en segundos: antes no se notaba y ninguna
+    // conexión salía hasta reiniciar el equipo.
+    IPAddress chip_ip = Ethernet.localIP();
 
-    ethernet_begin = Ethernet.begin(ethernet_mac_address) != 0;
+    if((uint32_t)chip_ip != (uint32_t)ethernet_ip)
+    {
+      logger.log("El W5500 perdio su configuracion: IP leida ");
+      logger.log(chip_ip);
+      logger.log(", asignada ");
+      logger.logln(ethernet_ip);
 
-    if(ethernet_begin)
-    {
-      logger.log("IP asignada: ");
-      logger.logln(Ethernet.localIP());
-      dhcp_failure_logged = false;
+      reset_ethernet_module("IP del W5500 perdida");
+      return ethernet_begin;
     }
-    else if(!dhcp_failure_logged)
-    {
-      logger.logln("No se pudo configurar DHCP; se reintenta cada minuto.");
-      dhcp_failure_logged = true;
-    }
+
+    maintain_dhcp_lease();
+    return true;
+  }
+
+  // Sin IP: un intento cada ETHERNET_DHCP_RETRY_MS aunque lo pidan las dos tareas. En la SD
+  // solo queda el primer intento fallido, hasta que se asigna IP o se desconecta el cable.
+  if(dhcp_attempted && millis() - last_dhcp_millis < ETHERNET_DHCP_RETRY_MS)
+    return false;
+
+  if(!dhcp_failure_logged)
+    logger.logln("Cable Ethernet detectado. Configurando DHCP...");
+  else
+    logger.debugln("Reintentando DHCP...");
+
+  if(!start_ethernet() && !dhcp_failure_logged)
+  {
+    logger.logln("No se pudo configurar DHCP; se reintenta cada minuto.");
+    dhcp_failure_logged = true;
   }
 
   return ethernet_begin;

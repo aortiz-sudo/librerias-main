@@ -191,7 +191,13 @@ El ESP32 lee su configuración desde la tarjeta SD al arrancar. Los archivos pri
 
 > El log de la SD solo guarda lo que sirve para diagnosticar en campo: errores, cambios de estado (red, servidor, impresora, sensor), un resumen del arranque, despachos y actualizaciones. Un error que se repite se registra la primera vez y cuando se recupera, no en cada reintento. El detalle de desarrollo (`logger.debug()`: JSON, tramas, pantallas, pings) solo sale por el puerto serie en los entornos de depuración. Las claves de usuario, la API key y el token de GitHub ya no se escriben en la SD.
 
-> La configuración de red (IP estática, gateway, DNS, puerto) y las direcciones I2C/pines se definen en `include/main.h` y en `config_ethernet()` dentro de `src/main.cpp`.
+> La red se configura por DHCP en `config_ethernet()` (`src/main.cpp`), con la MAC de Ethernet de fábrica de cada ESP32. Antes todos los equipos usaban `DE:AD:BE:EF:FE:ED`, y dos en la misma red recibían la misma IP. El servidor y el puerto vienen de `/Parametros.txt`; las direcciones I2C, los pines y los tiempos de red, de `include/main.h`.
+>
+> Recuperación de la red, con el cable conectado:
+> - **Cada 10 s:** se revisa el enlace y se renueva la IP con el DHCP cuando toca. Si el W5500 perdió su IP (por ejemplo, tras una baja de voltaje), se reinicia por software y se pide IP de nuevo.
+> - **Si la plataforma no responde 10 min:** se reinicia el W5500 y se pide IP de nuevo.
+> - **Si sigue sin responder a los 30 min:** se reinicia el equipo, solo con la pantalla de bloqueo y sin despacho ni impresión. La espera se duplica con cada reinicio seguido sin respuesta, hasta 240 min.
+> - **Sin red:** los eventos se guardan de inmediato en `/Eventos.txt` y se envían en lotes al volver la red.
 
 ---
 

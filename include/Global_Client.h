@@ -198,11 +198,14 @@ class Global_Client
         }
 
         /**
-         * \brief   Detiene la conexión con el servidor y libera el cliente.
+         * \brief   Detiene la conexión con el servidor y suelta su socket del W5500.
+         *          Cierra los dos clientes, como connect_to_server(): sirve aunque nunca se
+         *          haya conectado (m_global_client nulo).
          */
         virtual inline void client_stop()
         {
-            this->m_global_client->stop();
+            this->m_ssl_client.stop();
+            this->m_client.stop();
         }
 
 

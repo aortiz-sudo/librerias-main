@@ -588,6 +588,85 @@ extern "C"
 #define TAG_ID_SIZE 24                  ///< Tamaño máximo del identificador de un tag (incluye el nulo).
 #define MAX_NUMBER_OF_DISPATCHES 48     ///< Número máximo de despachos almacenados.
 
+/*--------------- RED ETHERNET (W5500) ---------------*/
+// Con #ifndef para poder bajarlos con -D al probar en el PCB.
+/**
+ * \def   ETHERNET_CHECK_INTERVAL_MS
+ * \brief Cada cuánto HTTP_Task revisa el enlace, la IP del W5500 y la renovación DHCP (10 s).
+ *        Antes era cada 60 s y una caída breve del enlace casi nunca se veía.
+ */
+#ifndef ETHERNET_CHECK_INTERVAL_MS
+  #define ETHERNET_CHECK_INTERVAL_MS        10000UL
+#endif
+/**
+ * \def   ETHERNET_DHCP_RETRY_MS
+ * \brief Espera entre intentos de obtener IP por DHCP mientras no hay (60 s).
+ */
+#ifndef ETHERNET_DHCP_RETRY_MS
+  #define ETHERNET_DHCP_RETRY_MS            60000UL
+#endif
+/**
+ * \def   ETHERNET_DHCP_TIMEOUT_MS
+ * \brief Tiempo máximo de un intento de DHCP (15 s). Corre con http_mutex tomado; el valor
+ *        por defecto de la librería (60 s) detenía también a Socket.IO.
+ */
+#ifndef ETHERNET_DHCP_TIMEOUT_MS
+  #define ETHERNET_DHCP_TIMEOUT_MS          15000UL
+#endif
+/**
+ * \def   ETHERNET_DHCP_RESPONSE_TIMEOUT_MS
+ * \brief Espera de cada respuesta del servidor DHCP (4 s, el valor de la librería).
+ */
+#ifndef ETHERNET_DHCP_RESPONSE_TIMEOUT_MS
+  #define ETHERNET_DHCP_RESPONSE_TIMEOUT_MS 4000UL
+#endif
+/**
+ * \def   ETHERNET_MAINTAIN_INTERVAL_MS
+ * \brief Cada cuánto se revisa si toca renovar la IP con el servidor DHCP (60 s).
+ */
+#ifndef ETHERNET_MAINTAIN_INTERVAL_MS
+  #define ETHERNET_MAINTAIN_INTERVAL_MS     60000UL
+#endif
+/**
+ * \def   ETHERNET_MAINTAIN_RETRY_MS
+ * \brief Después de una renovación fallida (5 min): cada intento puede tardar hasta
+ *        ETHERNET_DHCP_TIMEOUT_MS con http_mutex tomado.
+ */
+#ifndef ETHERNET_MAINTAIN_RETRY_MS
+  #define ETHERNET_MAINTAIN_RETRY_MS        300000UL
+#endif
+/**
+ * \def   NETWORK_REINIT_AFTER_MS
+ * \brief Tiempo sin respuesta de la plataforma, con el cable conectado, para reiniciar el
+ *        W5500 y volver a pedir IP (10 min). Se repite con la misma espera.
+ */
+#ifndef NETWORK_REINIT_AFTER_MS
+  #define NETWORK_REINIT_AFTER_MS           600000UL
+#endif
+/**
+ * \def   NETWORK_MIN_FAILURES
+ * \brief Peticiones fallidas seguidas, además del tiempo, para reiniciar el W5500.
+ */
+#ifndef NETWORK_MIN_FAILURES
+  #define NETWORK_MIN_FAILURES              3
+#endif
+/**
+ * \def   NETWORK_RESTART_AFTER_MS
+ * \brief Tiempo sin respuesta de la plataforma para reiniciar el equipo (30 min), ya con el
+ *        W5500 reiniciado. Se duplica con cada reinicio seguido sin respuesta, hasta
+ *        NETWORK_RESTART_MAX_SHIFT veces (30, 60, 120 y 240 min).
+ */
+#ifndef NETWORK_RESTART_AFTER_MS
+  #define NETWORK_RESTART_AFTER_MS          1800000UL
+#endif
+/**
+ * \def   NETWORK_RESTART_MAX_SHIFT
+ * \brief Veces que se puede duplicar NETWORK_RESTART_AFTER_MS.
+ */
+#ifndef NETWORK_RESTART_MAX_SHIFT
+  #define NETWORK_RESTART_MAX_SHIFT         3
+#endif
+
 /*--------------- SINCRONIZACIÓN CON LA PLATAFORMA ---------------*/
 /**
  * \def   PLATFORM_SYNC_INTERVAL_MS
