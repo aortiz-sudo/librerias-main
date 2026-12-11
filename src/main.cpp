@@ -5054,7 +5054,10 @@ void config_logger()
     vTaskDelay(200 / portTICK_PERIOD_MS);
     SPI.end();
     vTaskDelay(200 / portTICK_PERIOD_MS);
-    SPI.begin();
+    // Con los pines de la placa: SPI.begin() sin argumentos toma los de fábrica del ESP32
+    // (SCK 18, MISO 19, MOSI 23), que aquí son el relé 2, el relé 1 y el SCL del I2C. Sin
+    // SD el relé 2 quedaba encendido (SCK en reposo es LOW) y la pantalla dejaba de responder.
+    SPI.begin(SPI_SCK, SPI_MISO, SPI_MOSI);
     vTaskDelay(200 / portTICK_PERIOD_MS);
     SD.begin(CS_SD_CARD);
   }
