@@ -230,21 +230,33 @@ bool Ethernet_SocketIO::handshake()
     for(int i = 0; i < 7; i++)
         id[i] = digits[random(0, 64)];
 
-    char endpoint[90] = "";
+    // Los dos pasos van con "HTTP/1.1" y Host. Antes la línea de petición iba sin versión (con
+    // un \r\n pegado al endpoint) y el primer paso sin Host: Node.js directo lo aceptaba, pero
+    // un nginx enfrente lo toma como HTTP/0.9 y responde sin línea de estado, y el handshake
+    // se daba por rechazado.
+    char host_header[64] = "";
+    snprintf(host_header, sizeof(host_header), "%s:%d", this->m_server, this->m_port);
 
-    snprintf(endpoint, sizeof(endpoint), "/socket.io/?EIO=4&transport=polling&t=%s\r\n", id);
-    endpoint[sizeof(endpoint) - 1] = '\0';
+    char endpoint[90] = "";
+    snprintf(endpoint, sizeof(endpoint), "/socket.io/?EIO=4&transport=polling&t=%s", id);
 
     set_endpoint(endpoint);
-    
-    if(!send_http_request("GET", false))
-        return false;
+
+    // Como antes, el servidor cierra la conexión del primer paso; el segundo abre otra.
+    set_header("Host", host_header, 0);
+    set_header("Connection", "close", 1);
 
     const char content_length_header[128] = { "Content-Length" };
     char content_length_value[64] = "";
     char string[256] = "";
-    int http_code = http_response(&content_length_header, &content_length_value, 1, (uint8_t *)string, 256);
-    
+    int http_code = 0;
+
+    if(send_http_request("GET"))
+        http_code = http_response(&content_length_header, &content_length_value, 1, (uint8_t *)string, 256);
+
+    // Los encabezados apuntan a variables locales: no deben quedar para la siguiente petición.
+    flush_headers();
+
     if(http_code != 200)
         return false;
 
@@ -267,14 +279,9 @@ bool Ethernet_SocketIO::handshake()
     if(!client_connect)
         return false;
 
-    snprintf(endpoint, sizeof(endpoint) - 1,"/socket.io/?EIO=4&transport=websocket&sid=%s\r\n", this->m_sid);
-    endpoint[sizeof(endpoint) - 1] = '\0';
+    snprintf(endpoint, sizeof(endpoint), "/socket.io/?EIO=4&transport=websocket&sid=%s", this->m_sid);
 
     set_endpoint(endpoint);
-
-    char host_header[64]  = "";
-    snprintf(host_header, sizeof(host_header) - 1, "%s:%d", this->m_server, this->m_port);
-    host_header[sizeof(host_header) - 1] = '\0';
 
     set_header("Host", host_header, 0);
     set_header("Upgrade", "websocket", 1);
@@ -282,7 +289,7 @@ bool Ethernet_SocketIO::handshake()
     set_header("Sec-WebSocket-key", websocket_key, 3);
     set_header("Sec-WebSocket-Version", "13", 4);
 
-    if(!send_http_request("GET", false))
+    if(!send_http_request("GET"))
     {
         flush_headers();
         return false;
