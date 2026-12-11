@@ -649,6 +649,10 @@ void config_logger();
 void config_ethernet();
 /** @brief Verifica el enlace físico de Ethernet. @return true si el enlace está activo. */
 bool check_ethernet_link();
+/** @brief Arma el JSON con el que se envía o guarda un evento. @param p_event Evento. @param p_json Buffer destino. @param p_size Tamaño del buffer. @return true si cupo completo. */
+static bool build_event_json(const json_event_struct *p_event, char *p_json, size_t p_size);
+/** @brief Guarda un evento en /Eventos.txt sin intentar enviarlo; send_last_events() lo manda después. @param p_event Evento. */
+static void store_event(const json_event_struct *p_event);
 /** @brief Crea e inicializa las tareas de FreeRTOS. */
 void config_tasks();
 /** @brief Lee y procesa el core dump almacenado tras un reinicio inesperado. */
@@ -3179,23 +3183,8 @@ void save_to_sd()
 bool send_data(json_event_struct *p_json)
 {
   char json[MAX_EVENT_JSON_LENGTH]  = "";
-  char allocation_field[32] = "";
 
-  // Sin asignación (tag sin límite u otro evento) el campo se omite, como permite la
-  // plataforma: el evento queda igual al formato anterior y lo acepta un servidor
-  // que todavía no tiene las asignaciones.
-  if(p_json->allocation_id > 0)
-    snprintf(allocation_field, sizeof(allocation_field), ",\"idAsignacion\":%lu", (unsigned long)p_json->allocation_id);
-
-  int length = snprintf(json, sizeof(json), "[{\"fecha\":\"20%02u-%02u-%02uT%02u:%02u:%02u\",\"idEvento\":%u,\"folio\":%s,\"nivel\":%u,\"temperatura\":%d,\"energia\":%u.%02u,\"abierto\":%u,\"clave\":%s,\"idUsuario\":%s,\"cantidad\":%s,\"tag\":%s%s}]",
-                        p_json->year, p_json->month, p_json->day, p_json->hour, p_json->minute, p_json->second, p_json->event, p_json->ticket_number, p_json->fuel_level, p_json->fuel_temp, p_json->int_battery_level, p_json->dec_battery_level, p_json->open,
-                        p_json->password, p_json->user_id, p_json->quantity_dispatched, p_json->tag, allocation_field);
-
-  json[sizeof(json) - 1] = '\0';
-
-  // Recortado sería JSON inválido y el servidor rechazaría el lote donde se guarde.
-  if(length < 0 || length >= (int)sizeof(json))
-    logger.logln("El evento no cabe en MAX_EVENT_JSON_LENGTH.");
+  build_event_json(p_json, json, sizeof(json));
 
   // Si no se envía queda en /Eventos.txt; si se envía, lo tiene la plataforma.
   logger.debugln(json);
@@ -3206,12 +3195,51 @@ bool send_data(json_event_struct *p_json)
 
   http_client->flush_headers();
 
+  // Directo a la SD: antes iba por SD_Write_Queue, y con esa cola llena el evento se perdía.
+  // save_event() toma el candado de /Eventos.txt, así que se puede llamar desde esta tarea.
   if(!send)
-    build_sd_info(EVENTS_PATH, json, SAVE_EVENT);
+    save_event(json);
   else if(p_json->allocation_id > 0)
     confirm_consumption(p_json->allocation_id, parse_centiliters(p_json->quantity_dispatched));
 
   return send;
+}
+
+static bool build_event_json(const json_event_struct *p_event, char *p_json, size_t p_size)
+{
+  char allocation_field[32] = "";
+
+  // Sin asignación (tag sin límite u otro evento) el campo se omite, como permite la
+  // plataforma: el evento queda igual al formato anterior y lo acepta un servidor
+  // que todavía no tiene las asignaciones.
+  if(p_event->allocation_id > 0)
+    snprintf(allocation_field, sizeof(allocation_field), ",\"idAsignacion\":%lu", (unsigned long)p_event->allocation_id);
+
+  int length = snprintf(p_json, p_size, "[{\"fecha\":\"20%02u-%02u-%02uT%02u:%02u:%02u\",\"idEvento\":%u,\"folio\":%s,\"nivel\":%u,\"temperatura\":%d,\"energia\":%u.%02u,\"abierto\":%u,\"clave\":%s,\"idUsuario\":%s,\"cantidad\":%s,\"tag\":%s%s}]",
+                        p_event->year, p_event->month, p_event->day, p_event->hour, p_event->minute, p_event->second, p_event->event, p_event->ticket_number, p_event->fuel_level, p_event->fuel_temp, p_event->int_battery_level, p_event->dec_battery_level, p_event->open,
+                        p_event->password, p_event->user_id, p_event->quantity_dispatched, p_event->tag, allocation_field);
+
+  p_json[p_size - 1] = '\0';
+
+  // Recortado sería JSON inválido y el servidor rechazaría el lote donde se guarde.
+  if(length < 0 || length >= (int)p_size)
+  {
+    logger.logln("El evento no cabe en MAX_EVENT_JSON_LENGTH.");
+    return false;
+  }
+
+  return true;
+}
+
+static void store_event(const json_event_struct *p_event)
+{
+  char json[MAX_EVENT_JSON_LENGTH] = "";
+
+  build_event_json(p_event, json, sizeof(json));
+  logger.debugln(json);
+
+  // save_event() registra si no se pudo guardar.
+  save_event(json);
 }
 
 /**
@@ -3370,7 +3398,19 @@ void trigger_event(json_event p_event, bool p_use_password, float p_quantity, bo
     strncpy(json_struct.quantity_dispatched, null_text, sizeof(json_struct.quantity_dispatched));
 
   if(xQueueSend(Event_Queue, (void *)&json_struct, pdMS_TO_TICKS(10)) == pdTRUE)
+  {
     logger.debugln("Enviando evento...");
+    return;
+  }
+
+  // HTTP_Task no está vaciando la cola (atorada o esperando la red). Antes el evento se perdía
+  // sin dejar rastro; ahora se guarda y send_last_events() lo manda después. Escribir aquí en
+  // la SD detiene un momento a la tarea que lo dispara: en el despacho ya están los relés
+  // apagados.
+  logger.log("Cola de eventos llena: el evento ");
+  logger.log((unsigned int)p_event);
+  logger.logln(" se guarda en la SD.");
+  store_event(&json_struct);
 }
 
 /**
@@ -3407,13 +3447,13 @@ void check_events()
 {
   json_event_struct json_struct;
 
+  // Sin red, todo a la SD sin intentar conectar. Antes se quedaban hasta 10 eventos solo en
+  // RAM, y un corte de luz los borraba. Al volver la red, send_last_events() los manda en lotes.
   if(!ethernet_begin)
   {
-    if(uxQueueSpacesAvailable(Event_Queue) == 0)
-    {
-      if(xQueueReceive(Event_Queue, (void *)&json_struct, 0) == pdTRUE)
-        send_data(&json_struct);
-    }
+    while(xQueueReceive(Event_Queue, (void *)&json_struct, 0) == pdTRUE)
+      store_event(&json_struct);
+
     return;
   }
 
