@@ -88,12 +88,17 @@ int get_index(const char *p_string, char c)
 
 bool parse_json(const char *p_json, char p_keys[][32], char p_values[][32], size_t n)
 {
-  size_t counter = 0;
-
-  char *p = strchr(p_json, '"') + 1;
-
-  if(!p)
+  // Sin JSON (un evento de Socket.IO sin objeto) o sin ninguna comilla ("{}"): antes se
+  // usaba strchr(nullptr) o nullptr + 1, y el ESP32 se reiniciaba.
+  if(!p_json || n == 0)
     return false;
+
+  const char *quote = strchr(p_json, '"');
+
+  if(!quote)
+    return false;
+
+  const char *p = quote + 1;
 
   size_t data_counter = 0;
   size_t pos = 0;
@@ -116,15 +121,17 @@ bool parse_json(const char *p_json, char p_keys[][32], char p_values[][32], size
       }
       pos++;
     }
+    // El terminador va en pos, que sigue contando aunque ya no se guarde (más de 31
+    // caracteres): sin el tope se escribía fuera del renglón, o fuera del arreglo en el último.
     else if(c == ':')
     {
-      p_keys[data_counter][pos] = '\0';
+      p_keys[data_counter][pos < 31 ? pos : 31] = '\0';
       pos = 0;
       reading_key = false;
     }
     else if(c == ',')
     {
-      p_values[data_counter][pos] = '\0';
+      p_values[data_counter][pos < 31 ? pos : 31] = '\0';
       pos = 0;
       data_counter++;
       reading_key = true;
@@ -134,7 +141,7 @@ bool parse_json(const char *p_json, char p_keys[][32], char p_values[][32], size
   }
 
   if(data_counter < n)
-    p_values[data_counter][pos] = '\0';
+    p_values[data_counter][pos < 31 ? pos : 31] = '\0';
 
   return true;
 }

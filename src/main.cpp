@@ -733,7 +733,7 @@ void send_update_state(bool p_state);
 void update_user(const char *p_payload);
 /** @brief Callback de Socket.IO para actualizar un producto. @param p_payload Carga útil con los datos del producto. */
 void update_product(const char *p_payload);
-/** @brief Callback de Socket.IO para actualizar el firmware. @param p_payload Carga útil con la información del firmware. */
+/** @brief Callback de Socket.IO para actualizar el firmware del ESP32. @param p_payload Objeto con "version" en cualquiera de sus primeros 8 campos, o "" si el evento llegó sin objeto. */
 void update_firmware(const char *p_payload);
 /** @brief Callback de Socket.IO ejecutado cuando el dispositivo se conecta. @param payload Carga útil del evento de conexión. */
 void device_connected(const char *payload);
@@ -5809,22 +5809,35 @@ void update_product(const char *p_payload)
   char str_product[32] = "";
   char str_product_id[32] = "";
 
-  if(get_json_key_value(keys, values, "precio", str_price, 3))
+  bool has_price = get_json_key_value(keys, values, "precio", str_price, 3);
+  bool has_product = get_json_key_value(keys, values, "nombre", str_product, 3);
+  bool has_product_id = get_json_key_value(keys, values, "id", str_product_id, 3);
+
+  if(!has_price && !has_product && !has_product_id)
+  {
+    logger.logln("Actualizacion de producto ignorada: el evento no trae precio, nombre ni id.");
+    return;
+  }
+
+  if(has_price)
   {
     price = atof(str_price);
     screen->set_price(price);
   }
 
-  if(get_json_key_value(keys, values, "nombre", str_product, 3))
+  if(has_product)
     strncpy(product, (const char *)str_product, sizeof(product));
 
-  get_json_key_value(keys, values, "id", str_product_id, 3);
-
+  // Solo se guarda lo que vino: antes un campo que faltaba se escribía vacío en /Parametros.txt.
   uint8_t param_pos[3] = {  PRODUCT_POS, PRICE_POS, PRODUCT_ID_POS };
   const char *params[3] = { (const char *)str_product, (const char *)str_price, (const char *)str_product_id };
+  const bool received[3] = { has_product, has_price, has_product_id };
 
   for(int i = 0; i < 3; i++)
-    build_sd_info(PARAMETERS_PATH, params[i], SAVE_GENERAL_PARAMETER, param_pos[i]);
+  {
+    if(received[i])
+      build_sd_info(PARAMETERS_PATH, params[i], SAVE_GENERAL_PARAMETER, param_pos[i]);
+  }
 }
 
 /**
@@ -6002,13 +6015,16 @@ static void commit_fw_version(uint8_t p_component)
  */
 void update_firmware(const char *p_payload)
 {
-  char keys[32] = "";
-  char values[32] = "";
+  // "version" puede venir en cualquiera de los primeros FIRMWARE_EVENT_PAIRS campos del
+  // objeto; antes solo se leía el primero. Sin objeto o sin "version" se responde estado 0.
+  constexpr size_t FIRMWARE_EVENT_PAIRS = 8;
+  char keys[FIRMWARE_EVENT_PAIRS][32] = { 0 };
+  char values[FIRMWARE_EVENT_PAIRS][32] = { 0 };
 
-  parse_json(p_payload, &keys, &values, 1);
+  parse_json(p_payload, keys, values, FIRMWARE_EVENT_PAIRS);
 
   char version[32] = "";
-  get_json_key_value(&keys, &values, "version", version, 1);
+  get_json_key_value(keys, values, "version", version, FIRMWARE_EVENT_PAIRS);
   trim_trailing_whitespace(version);
 
   logger.log("Actualizacion de firmware solicitada: ");

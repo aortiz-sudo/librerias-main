@@ -144,7 +144,9 @@ bool Ethernet_SocketIO::connect_to_namespace(int p_namespace_index)
 
     char key[32] = "";
     char value[32] = "";
-    char sid[25] = "";
+    // 32 como cada valor: get_json_key_value() escribe 32 bytes en la salida. Con 25 se
+    // escribían 7 fuera del buffer en cada conexión al namespace.
+    char sid[32] = "";
 
     parse_json(json, &key, &value, 1);
     get_json_key_value(&key, &value, "sid", &sid[0], 1);
@@ -566,10 +568,15 @@ void Ethernet_SocketIO::event_handler(const char *p_data, size_t p_length)
         logger.log("Evento: ");
         logger.logln(event_name);
 
+        // Algunos eventos llegan sin objeto (asignaciones, configuración del dispositivo):
+        // reciben "" en lugar de nullptr, con el que los callbacks que leen el JSON
+        // hacían reiniciar al ESP32.
+        const char *payload = strchr(p_data, '{');
+
         for(int i = 0; i < this->m_event_counter; i++)
         {
             if(strcmp((const char *)event_name, this->m_events[i]) == 0)
-                this->m_callback_functions[i](strchr(p_data, '{'));
+                this->m_callback_functions[i](payload ? payload : "");
         }
     }
     else if(p_data[0] == (char)CONNECT_MESSAGE)
@@ -580,19 +587,24 @@ void Ethernet_SocketIO::event_handler(const char *p_data, size_t p_length)
 
 void Ethernet_SocketIO::get_event_name(const char *p_data, char *p_string, size_t p_buffer_length)
 {
-    char *temp = strchr(p_data, '"') + 1;
+    p_string[0] = '\0';
+
+    // Sin comillas no hay nombre. Antes se leía desde nullptr + 1, y un nombre de
+    // p_buffer_length caracteres escribía el terminador un byte fuera del buffer.
+    const char *start = strchr(p_data, '"');
+
+    if(!start || p_buffer_length == 0)
+        return;
+
+    start++;
 
     size_t counter = 0;
-    do
+
+    while(start[counter] != '\0' && start[counter] != '"' && counter < p_buffer_length - 1)
     {
-        p_string[counter] = *temp++;
-
+        p_string[counter] = start[counter];
         counter++;
-
-        if(counter >= p_buffer_length)
-            break;
-
-    } while (*temp != '"');
+    }
 
     p_string[counter] = '\0';
 }
